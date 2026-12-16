@@ -1,0 +1,274 @@
+"""Dispatch specialist CTF analysis requests to explicit engine functions."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from .crypto import analyze_crypto, analyze_classical, analyze_crypto_pipeline, analyze_rsa, analyze_repeating_key_xor
+from .crypto.classical import apply_known_classical
+from .forensics import analyze_forensics, compare_hid_captures
+from .crypto.z3_adapter import capability_status, solve_xor_crib
+from .crypto.transformations import analyze_transform_chain, search_reverse_add_xor
+from .crypto.hashes import analyze_hash
+from .orchestrator import analyze_challenge
+from .reverse_engineering import analyze_binary
+from .pwn import analyze_pwn
+from .web import analyze_web
+from .misc import analyze_misc
+from .investigation import run_investigation
+
+
+ANALYSIS_OPERATIONS = {
+    "crypto.text": "Crypto text reconnaissance",
+    "crypto.pipeline": "Automatic bounded cryptanalysis pipeline",
+    "crypto.classical": "Specific classical-cipher analysis",
+    "crypto.classical.apply": "Apply explicitly evidenced classical parameters",
+    "crypto.xor.repeating": "Repeating-key XOR analysis",
+    "crypto.transform_chain": "Apply an allow-listed transformation chain",
+    "crypto.transform_search.reverse_add_xor": "Bounded reverse/add/XOR parameter search",
+    "crypto.rsa": "RSA weakness detection",
+    "crypto.hash.identify_verify": "Common digest-length classification and supplied-candidate verification",
+    "crypto.z3.status": "Optional Z3 capability status",
+    "crypto.z3.solve_xor_crib": "Bounded Z3 single-byte XOR crib constraints",
+    "forensics.file": "Forensic artifact inspection",
+    "forensics.hid.compare": "Compare paired USBPcap HID keyboard captures",
+    "analysis.orchestrate": "Bounded multi-engine challenge analysis",
+    "analysis.investigate": "Iterative, budgeted evidence-driven challenge investigation",
+    "reverse_engineering.file": "Static ELF/PE header and string analysis; no binary execution",
+    "reverse_engineering.native_tools": "Bounded GNU readelf and strings analysis through the Windows supervisor",
+    "reverse_engineering.disassemble": "Optional bounded objdump static disassembly",
+    "pwn.file": "Heuristic source and executable pwn triage; no exploit execution",
+    "web.file": "Offline web source, HTML, and JWT payload inspection",
+    "misc.file": "Miscellaneous signature, Unicode, and binary text inspection",
+}
+ANALYSIS_OPERATION_POLICIES = {
+    name: {
+        "classification": ("external-tool" if name in {"reverse_engineering.disassemble", "reverse_engineering.native_tools"} else
+                            "composite" if name in {"analysis.investigate", "forensics.file"} else "internal"),
+        "executable": "objdump" if name == "reverse_engineering.disassemble" else None,
+        "argument_policy": "registered typed operation" if name in {"reverse_engineering.disassemble", "reverse_engineering.native_tools"} else "typed Python parameters",
+        "timeout_seconds": 20 if name in {"reverse_engineering.disassemble", "reverse_engineering.native_tools"} else None,
+        "memory_limit_bytes": 512 * 1024 * 1024 if name in {"reverse_engineering.disassemble", "reverse_engineering.native_tools"} else None,
+        "process_limit": 8 if name in {"reverse_engineering.disassemble", "reverse_engineering.native_tools"} else 0,
+        "output_limit_bytes": 256 * 1024 if name in {"reverse_engineering.disassemble", "reverse_engineering.native_tools"} else None,
+        "workspace_required": True,
+        "network_requirement": "offline",
+        "delegated_classifications": ["internal", "external-tool"] if name in {"analysis.investigate", "forensics.file"} else [],
+        "untrusted_code_execution": False,
+    }
+    for name in ANALYSIS_OPERATIONS
+}
+UNSUPPORTED_ENGINES = {
+    "android": "APK manifest inspection is not implemented",
+}
+
+
+def run_analysis(operation: str, parameters: dict[str, Any], workspace: Path) -> dict[str, Any]:
+    if operation == "crypto.text":
+        return analyze_crypto(parameters.get("text"), str(parameters.get("source_file", "input")))
+    if operation == "crypto.pipeline":
+        depth, nodes = parameters.get("max_depth", 4), parameters.get("max_nodes", 96)
+        cipher = parameters.get("specific_cipher")
+        if type(depth) is not int or type(nodes) is not int or (cipher is not None and not isinstance(cipher, str)):
+            return {"success": False, "status": "invalid_arguments", "findings": [], "error": "invalid pipeline bounds or cipher selection"}
+        return analyze_crypto_pipeline(parameters.get("text"), str(parameters.get("source_file", "input")), depth, nodes, cipher)
+    if operation == "crypto.classical":
+        max_key = parameters.get("max_key_length", 16)
+        if type(max_key) is not int:
+            return {"success": False, "status": "invalid_arguments", "findings": [], "error": "max_key_length must be an integer"}
+        return analyze_classical(parameters.get("text"), parameters.get("cipher", ""), max_key, str(parameters.get("source_file", "input")))
+    if operation == "crypto.classical.apply":
+        options = parameters.get("options", {})
+        if not isinstance(options, dict):
+            return {"success": False, "status": "invalid_arguments", "findings": [], "error": "options must be an object"}
+        return apply_known_classical(parameters.get("text"), parameters.get("cipher", ""), options, str(parameters.get("source_file", "input")))
+    if operation == "crypto.xor.repeating":
+        try:
+            ciphertext = bytes.fromhex(parameters.get("ciphertext_hex", ""))
+            known = bytes.fromhex(parameters["known_plaintext_hex"]) if parameters.get("known_plaintext_hex") is not None else None
+        except (TypeError, ValueError):
+            return {"success": False, "status": "invalid_arguments", "findings": [], "error": "ciphertext and known plaintext must be valid hexadecimal"}
+        max_key, candidate_lengths, key_length = parameters.get("max_key_length", 40), parameters.get("candidate_key_lengths", 5), parameters.get("key_length")
+        if any(type(value) is not int for value in (max_key, candidate_lengths)) or (key_length is not None and type(key_length) is not int):
+            return {"success": False, "status": "invalid_arguments", "findings": [], "error": "key search bounds must be integers"}
+        return analyze_repeating_key_xor(ciphertext, max_key, candidate_lengths, known, parameters.get("mode", "text"), key_length, str(parameters.get("source_file", "input")))
+    if operation == "crypto.transform_chain":
+        return analyze_transform_chain(parameters.get("text"), parameters.get("steps"), str(parameters.get("source_file", "input")))
+    if operation == "crypto.transform_search.reverse_add_xor":
+        return search_reverse_add_xor(parameters.get("values"), parameters.get("max_offset", 32), parameters.get("max_candidates", 10))
+    if operation == "crypto.rsa":
+        return analyze_rsa(parameters, str(parameters.get("source_file", "rsa_parameters")))
+    if operation == "crypto.hash.identify_verify":
+        return analyze_hash(parameters.get("digest"), parameters.get("candidate"), parameters.get("algorithms"))
+    if operation == "crypto.z3.status":
+        return {**capability_status(), "operations": {name: description for name, description in ANALYSIS_OPERATIONS.items() if name.startswith("crypto.")}}
+    if operation == "crypto.z3.solve_xor_crib":
+        return solve_xor_crib(parameters.get("ciphertext_hex", ""), parameters.get("known_plaintext_hex", ""), parameters.get("offset", 0), parameters.get("timeout_ms", 1000))
+    if operation == "forensics.file":
+        filename = parameters.get("filename")
+        if not isinstance(filename, str):
+            return {"success": False, "status": "invalid_arguments", "findings": [], "error": "filename is required"}
+        try:
+            path = _safe_artifact_path(workspace, filename)
+        except (ValueError, FileNotFoundError) as error:
+            return {"success": False, "status": "invalid_arguments", "findings": [], "error": str(error)}
+        verify_archive = parameters.get("verify_archive", False)
+        if type(verify_archive) is not bool:
+            return {"success": False, "status": "invalid_arguments", "findings": [], "error": "verify_archive must be a boolean"}
+        base = analyze_forensics(path, filename)
+        from .forensics_tools import analyze_with_native_tools
+        native = analyze_with_native_tools(path, filename, workspace, verify_archive=verify_archive,
+                                           cancellation_event=parameters.get("_cancellation_event"))
+        import hashlib
+        artifact_hash = base.get("sha256", "")
+        all_findings = base.get("findings", []) + native["findings"]
+        for index, finding in enumerate(all_findings):
+            finding.setdefault("finding_id", hashlib.sha256(f"{artifact_hash}:{finding.get('analysis_method')}:{index}".encode()).hexdigest()[:20])
+            finding.setdefault("artifact_sha256", artifact_hash)
+            finding.setdefault("operation_id", "forensics.file")
+            finding.setdefault("evidence_location", {"artifact": filename})
+            finding.setdefault("completeness", "parser_result_with_documented_scope")
+            finding.setdefault("limitations", [])
+        return {**base, "findings": base.get("findings", []) + native["findings"],
+                "operations_attempted": native["operations_attempted"], "native_integrations": native["integrations"],
+                "limitations": ["Python PCAP parser uses best-effort sequence ordering; TShark follow reassembly is used only when TShark is installed.",
+                                "External archive tools list/test archives only; file extraction remains with the bounded safe intake path."],
+                "verification_status": "unverified"}
+    if operation == "forensics.hid.compare":
+        player,reference=parameters.get("player_filename"),parameters.get("reference_filename")
+        if not isinstance(player,str) or not isinstance(reference,str):
+            return {"success":False,"status":"invalid_arguments","findings":[],"error":"player_filename and reference_filename are required"}
+        try:
+            ppath=_safe_artifact_path(workspace,player);rpath=_safe_artifact_path(workspace,reference)
+        except (ValueError,FileNotFoundError) as error:
+            return {"success":False,"status":"invalid_arguments","findings":[],"error":str(error)}
+        return compare_hid_captures(ppath,rpath,player,reference)
+    if operation == "analysis.orchestrate":
+        filenames, engines = parameters.get("filenames"), parameters.get("engines")
+        if filenames is not None and (not isinstance(filenames, list) or any(not isinstance(x, str) for x in filenames)):
+            return {"success": False, "status": "invalid_arguments", "findings": [], "error": "filenames must be a list of relative paths"}
+        if engines is not None and (not isinstance(engines, list) or any(not isinstance(x, str) for x in engines)):
+            return {"success": False, "status": "invalid_arguments", "findings": [], "error": "engines must be a list of engine names"}
+        return analyze_challenge(workspace, filenames, engines)
+    if operation == "analysis.investigate":
+        from ..registry import discover_engine
+        execution_engine = discover_engine()
+        def available(step: str) -> bool:
+            if step == "reverse_engineering.native_tools":
+                return any(execution_engine.capabilities.get(tool) and execution_engine.capabilities[tool].supported
+                           for tool in ("strings", "readelf"))
+            if step != "reverse_engineering.disassemble": return step in ANALYSIS_OPERATIONS
+            capability = execution_engine.capabilities.get("objdump")
+            return bool(capability and capability.supported and capability.executable and execution_engine.supervisor.capabilities["job_objects"])
+        def execute(step: str, args: dict[str, Any]) -> dict[str, Any]:
+            clean_args = {key: value for key, value in args.items() if not key.startswith("_")}
+            if step == "reverse_engineering.disassemble":
+                return _analyze_disassembly(clean_args, workspace, execution_engine,
+                    args.get("_remaining_seconds"), args.get("_output_limit_bytes"), args.get("_cancellation_event"))
+            return run_analysis(step, clean_args, workspace)
+        return run_investigation(workspace, parameters, execute, available)
+    if operation in {"reverse_engineering.file", "reverse_engineering.native_tools", "pwn.file", "web.file", "misc.file", "reverse_engineering.disassemble"}:
+        filename = parameters.get("filename")
+        if not isinstance(filename, str):
+            return {"success": False, "status": "invalid_arguments", "findings": [], "error": "filename is required"}
+        try:
+            path = _safe_artifact_path(workspace, filename)
+        except (ValueError, FileNotFoundError) as error:
+            return {"success": False, "status": "invalid_arguments", "findings": [], "error": str(error)}
+        if operation == "reverse_engineering.disassemble":
+            from ..registry import discover_engine
+            return _analyze_disassembly(parameters, workspace, discover_engine())
+        if operation == "reverse_engineering.native_tools":
+            return _analyze_native_binary_tools(path, filename, workspace)
+        analyzer = {"reverse_engineering.file": analyze_binary, "pwn.file": analyze_pwn, "web.file": analyze_web, "misc.file": analyze_misc}[operation]
+        if operation == "web.file":
+            key=parameters.get("jwt_hs256_key")
+            if key is not None and not isinstance(key,str):return {"success":False,"status":"invalid_arguments","findings":[],"error":"jwt_hs256_key must be a string when supplied"}
+            return analyze_web(path,filename,key)
+        return analyzer(path, filename)
+    engine = operation.split(".", 1)[0]
+    if engine in UNSUPPORTED_ENGINES:
+        return {"success": False, "status": "unsupported", "engine": engine, "findings": [], "error": UNSUPPORTED_ENGINES[engine]}
+    return {"success": False, "status": "unsupported", "findings": [], "error": f"Unknown analysis operation: {operation}"}
+
+
+def _analyze_disassembly(parameters: dict[str, Any], workspace: Path, engine: Any,
+                         remaining_seconds: object = None, output_limit_bytes: object = None,
+                         cancellation_event: Any = None) -> dict[str, Any]:
+    filename = parameters.get("filename")
+    if not isinstance(filename, str):
+        return {"success": False, "status": "invalid_arguments", "engine": "reverse_engineering", "findings": [], "error": "filename is required"}
+    try:
+        path = _safe_artifact_path(workspace, filename)
+    except (ValueError, FileNotFoundError) as error:
+        return {"success": False, "status": "invalid_arguments", "engine": "reverse_engineering", "findings": [], "error": str(error)}
+    probe = engine.run("objdump.version", {}, cancellation_event=cancellation_event)
+    if probe.get("status") != "completed" or not probe.get("success"):
+        return {"success": False, "status": probe.get("status", "unsupported"), "engine": "reverse_engineering", "findings": [], "error": "objdump is unavailable or failed its version probe"}
+    kwargs: dict[str, Any] = {"workspace_root": workspace, "cancellation_event": cancellation_event}
+    if type(remaining_seconds) in (int, float): kwargs["timeout_seconds"] = max(.1, min(20, float(remaining_seconds)))
+    if type(output_limit_bytes) is int: kwargs["output_limit_bytes"] = max(1024, min(256 * 1024, output_limit_bytes))
+    result = engine.run("objdump.disassemble", {"path": str(path)}, **kwargs)
+    if not result.get("success"):
+        return {"success": False, "status": result.get("status", "unsupported"), "engine": "reverse_engineering", "findings": [], "error": "bounded objdump disassembly failed", "tool_result": result}
+    from .models import make_finding
+    finding = make_finding("Produced bounded disassembly with locally validated GNU objdump",
+        {"tool": "objdump", "version": probe.get("stdout", "").splitlines()[0] if probe.get("stdout") else "version probe passed",
+         "output": result.get("stdout", "")[:200000], "range": {"start": 0, "stop": 65536}},
+        filename, "objdump_static_disassembly", .95, "Use the listing to trace relevant functions; output is not a verified solution").to_dict()
+    return {"success": True, "status": "analyzed", "engine": "reverse_engineering", "findings": [finding],
+            "capabilities": {"disassembly": True, "max_address": 65536}, "verification_status": "unverified",
+            "tool_execution": {key: result.get(key) for key in ("duration_seconds", "resource_limits", "enforcement", "output_truncated")}}
+
+
+def _analyze_native_binary_tools(path: Path, filename: str, workspace: Path) -> dict[str, Any]:
+    """Run only registered readelf/strings adapters; captured output remains bounded evidence."""
+    from ..registry import discover_engine
+    from .models import make_finding
+    engine = discover_engine()
+    attempts: list[dict[str, Any]] = []
+    findings: list[dict[str, Any]] = []
+    with path.open("rb") as source:
+        is_elf = source.read(4) == b"\x7fELF"
+    selected = (["readelf.inspect"] if is_elf else []) + ["strings.extract"]
+    for operation in selected:
+        tool = engine.operations[operation].tool
+        capability = engine.capabilities.get(tool)
+        if not capability or not capability.supported:
+            attempts.append({"operation": operation, "status": "unsupported", "reason": capability.reason if capability else "not registered"})
+            continue
+        result = engine.run(operation, {"path": str(path)}, workspace_root=workspace)
+        attempts.append({"operation": operation, "status": result.get("status"), "success": result.get("success"),
+                         "return_code": result.get("return_code"), "duration_seconds": result.get("duration_seconds"),
+                         "output_truncated": result.get("output_truncated", False)})
+        if result.get("success"):
+            output = str(result.get("stdout", ""))[:200000]
+            findings.append(make_finding(
+                f"Collected bounded static output from GNU {tool}",
+                {"tool": tool, "operation": operation, "output": output,
+                 "artifact_sha256": __import__("hashlib").sha256(path.read_bytes()).hexdigest(),
+                 "output_truncated": result.get("output_truncated", False)},
+                filename, f"supervised_{tool}_analysis", .9,
+                "Use this output as static evidence; it is not decompilation or a proof of behavior").to_dict())
+    successes = any(item.get("success") for item in attempts)
+    return {"success": successes, "status": "analyzed" if successes else "unsupported",
+            "engine": "reverse_engineering", "artifact": filename,
+            "operations_attempted": attempts, "findings": findings,
+            "limitations": ["Disassembly and string output are bounded static evidence, not decompilation.",
+                            "Unavailable tools are reported unsupported; no uploaded code was executed."],
+            "suggested_follow_up_operations": ["reverse_engineering.file", "reverse_engineering.disassemble"],
+            "candidate_values": [], "verification_status": "unverified"}
+
+
+def _safe_artifact_path(workspace: Path, filename: str) -> Path:
+    normalized = filename.replace("\\", "/")
+    if not normalized or normalized.startswith("/") or ":" in normalized or any(part in {"", ".", ".."} for part in normalized.split("/")):
+        raise ValueError("filename must be a normalized relative artifact path")
+    root = workspace.resolve()
+    candidate = (root / Path(*normalized.split("/"))).resolve(strict=True)
+    if candidate == root or root not in candidate.parents:
+        raise ValueError("artifact path escapes session workspace")
+    if not candidate.is_file():
+        raise FileNotFoundError(filename)
+    return candidate

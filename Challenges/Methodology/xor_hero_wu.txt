@@ -1,0 +1,75 @@
+XOR HERO — CTF SOLVING METHODOLOGY
+
+Category: Cryptography / Single-Byte XOR Objective: Recover the
+single-byte XOR key and decrypt the hexadecimal ciphertext to obtain the
+flag.
+
+1.  INSPECT THE CIPHERTEXT
+
+The challenge provides the ciphertext as hexadecimal:
+
+    1669376a34216b393e623c3f63696e686c6a386e6e6b6e6a3f3c69636c3b6a6e3e3c3b3e386827
+
+The hint states: - The first ciphertext byte is 0x16. - XOR it with
+0x4c.
+
+2.  RECOVER THE XOR KEY
+
+For single-byte XOR encryption:
+
+    ciphertext_byte = plaintext_byte XOR key
+
+XOR is its own inverse, so:
+
+    key = ciphertext_byte XOR plaintext_byte
+
+Using the hint:
+
+    key = 0x16 XOR 0x4c
+        = 0x5a
+
+Therefore, the single-byte XOR key is 0x5A.
+
+3.  DECODE THE HEXADECIMAL CIPHERTEXT
+
+First convert the hexadecimal string into bytes. Then XOR every byte
+with 0x5A.
+
+Python:
+
+    ciphertext_hex = (
+        "1669376a34216b393e623c3f63696e686c6a386e6e6b6e"
+        "6a3f3c69636c3b6a6e3e3c3b3e386827"
+    )
+
+    ciphertext = bytes.fromhex(ciphertext_hex)
+    key = 0x5A
+
+    plaintext = bytes(byte ^ key for byte in ciphertext)
+    print(plaintext.decode("ascii"))
+
+4.  RECOVER THE FLAG
+
+The decrypted plaintext is:
+
+    L3m0n{1cd8fe934260b44140ef396a04dfadb2}
+
+This matches the required L3m0n flag format.
+
+FINAL FLAG
+
+    L3m0n{1cd8fe934260b44140ef396a04dfadb2}
+
+TOOLS AND TECHNIQUES - Hexadecimal decoding: converts the displayed hex
+string into bytes. - XOR properties: XOR with the same key reverses the
+encryption. - Single-byte XOR: applies the same 0x5A key to every
+ciphertext byte. - Python bytes.fromhex(): parses the ciphertext. -
+Python byte-wise XOR: decrypts the bytes.
+
+CONCLUSION
+
+The ciphertext was encrypted using a single-byte XOR key. The hint
+supplied the first ciphertext byte (0x16) and its corresponding
+plaintext byte (0x4C). XORing these values recovered the key 0x5A.
+Applying that key to every byte of the decoded ciphertext revealed the
+flag.

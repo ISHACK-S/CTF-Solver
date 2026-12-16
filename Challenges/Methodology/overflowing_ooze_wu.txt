@@ -1,0 +1,110 @@
+OVERFLOWING OOZE — CTF SOLVING METHODOLOGY
+
+Category: Binary Exploitation / Stack-Based Buffer Overflow Source file:
+ooze.c
+
+OBJECTIVE Overflow the 16-byte name field in the badge structure so that
+the adjacent is_admin integer becomes non-zero. When this condition is
+met, the program calls print_flag().
+
+1.  INSPECT THE SOURCE CODE
+
+The program defines this structure:
+
+    struct {
+        char name[16];
+        int is_admin;
+    } badge;
+
+The name field has a capacity of 16 bytes. The is_admin integer is
+placed immediately after it in memory.
+
+The program initializes the integer to zero:
+
+    badge.is_admin = 0;
+
+2.  IDENTIFY THE VULNERABILITY
+
+The program reads the name using:
+
+    gets(badge.name);
+
+The gets() function does not enforce the size of the destination buffer.
+Input longer than 16 bytes can therefore continue writing into adjacent
+memory and overwrite badge.is_admin.
+
+This is a stack-based buffer overflow.
+
+3.  UNDERSTAND THE SUCCESS CONDITION
+
+The program checks:
+
+    if (badge.is_admin != 0) {
+        print_flag();
+    }
+
+The integer does not need to equal a particular value. It only needs to
+be non-zero.
+
+On a typical little-endian system, writing the byte 0x01 into the first
+byte of the integer makes its value equal to 1, while the remaining
+bytes can stay zero.
+
+4.  CONSTRUCT THE PAYLOAD
+
+The payload needs: - 16 padding bytes to fill name. - One byte with the
+value 0x01 to overwrite the first byte of is_admin.
+
+For a stack visualizer that supports hexadecimal escapes, use:
+
+    AAAAAAAAAAAAAAAA\\x01
+
+This is 16 ASCII A characters followed by the byte 0x01.
+
+The expected layout is:
+
+    name:     AAAAAAAAAAAAAAAA
+    is_admin: 1
+
+5.  RUN THE PAYLOAD
+
+Open the Overflowing Ooze stack visualizer.
+
+Enter the payload:
+
+    AAAAAAAAAAAAAAAA\\x01
+
+Run the simulated program and inspect the displayed stack and output.
+
+The expected check is:
+
+    is_admin = 1
+
+The program should then print:
+
+    Admin badge detected. The ooze lets you through...
+
+6.  RETRIEVE THE FLAG
+
+The source code shows that print_flag() opens a file named flag.txt:
+
+    FILE *f = fopen("flag.txt", "r");
+
+It reads and prints the file’s contents. The supplied ooze.c source does
+not contain the actual flag, and the uploaded source alone cannot reveal
+it. Retrieve the flag from the successful challenge execution. For local
+testing, create a flag.txt file beside the compiled executable.
+
+TOOLS AND TECHNIQUES - C source-code inspection. - Stack layout
+analysis. - Stack-based buffer overflow. - Little-endian integer
+representation. - Hexadecimal byte escapes in the visualizer.
+
+CONCLUSION
+
+The vulnerability is caused by using gets() to read an unbounded string
+into a 16-byte name buffer. Since is_admin is placed immediately after
+that buffer, 16 padding bytes followed by 0x01 overwrite the integer
+with a non-zero value. This satisfies the program’s authorization check
+and invokes print_flag(). The actual flag must be read from the
+challenge environment because it is stored in flag.txt, not in the
+supplied source code.

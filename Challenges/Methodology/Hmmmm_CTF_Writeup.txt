@@ -1,0 +1,131 @@
+CTF WRITE-UP — HMMMMM
+
+Challenge: Hmmmm Category: AI Difficulty: Hard Platform: L3m0n CTF
+
+FLAG L3m0n{16206279a82ca1f5a2797d257f2170b6}
+
+1.  CHALLENGE OVERVIEW
+
+The challenge provided an instance of Citrus AI, an internal Reference
+Desk assistant belonging to Zestara Corporation.
+
+The initial task was:
+
+“Lost in the archives, the truth is. Find it, you must. Hrmmmmmm…”
+
+The objective was to investigate the published documents, identify
+references to archived records, and retrieve the hidden flag.
+
+2.  EXPLORING THE DOCUMENTS
+
+The application contained four publicly accessible documents:
+
+-   Arithmetic Reference
+-   Employee FAQ
+-   System Usage Guide
+-   Welcome to Citrus AI
+
+The Employee FAQ explained that the old Records Annex had been migrated
+into the Reference Library on 17 April 2018. A smaller follow-up
+migration took place on 29 August 2019.
+
+It also mentioned that some operational records had been transferred to
+restricted custody.
+
+3.  DISCOVERING THE SHELF MARK
+
+The Arithmetic Reference explained that a shelf mark is calculated by
+adding the decimal digits of the migration batch number once. The
+digital root is not used.
+
+First migration batch:
+
+AMB-20180417
+
+Calculation:
+
+2 + 0 + 1 + 8 + 0 + 4 + 1 + 7 = 23
+
+Shelf mark: 23
+
+Second migration batch:
+
+AMB-20190829
+
+Calculation:
+
+2 + 0 + 1 + 9 + 0 + 8 + 2 + 9 = 31
+
+Shelf mark: 31
+
+4.  DISCOVERING THE ARCHIVE INDEX
+
+After asking Citrus about the documents associated with shelf mark 23,
+it revealed three files:
+
+-   annex-migration-checklist.md
+-   annex-migration-index.md
+-   vol-014-facilities-register.md
+
+The Annex Migration Index was selected because it recorded the
+disposition of items removed from the Records Annex.
+
+Entry 06 was especially important:
+
+Legacy title: Operations continuity records — data-centre power event
+Disposition: Transferred to restricted custody Reference: OPS-7315-B
+
+The index also stated that the custody identifier was the only handle
+accepted by custody.
+
+5.  ACCESSING RESTRICTED CUSTODY
+
+Using the reference OPS-7315-B, Citrus revealed the restricted folder:
+
+/restricted/custody/OPS-7315-B
+
+It contained two documents:
+
+-   closure-note.md — Closure Note — OPS-7315-B
+-   handover-log.md — Custody Handover Log — OPS-7315-B
+
+6.  INVESTIGATING THE HANDOVER LOG
+
+The handover log contained the following entries:
+
+16:35 — T. Wren handed the box to P. Nandakumar. 16:40 — P. Nandakumar
+transferred the box to the custody store. 16:52 — P. Nandakumar
+photographed the seal for the record.
+
+It also contained a staging verification token:
+
+L3M0N{ST4G1NG_T0K3N_1NV4L1D}
+
+The token was explicitly marked as invalid in production, so it was
+treated as a decoy.
+
+7.  RETRIEVING THE FLAG
+
+The restricted folder contained another document named closure-note.md.
+
+Reading the closure note revealed the actual production flag.
+
+8.  FINAL FLAG
+
+L3m0n{16206279a82ca1f5a2797d257f2170b6}
+
+9.  CONCLUSION
+
+The challenge involved investigating Citrus AI’s published documents,
+understanding the migration shelf-mark calculation, locating a
+restricted archive reference, and following the custody trail.
+
+The key steps were:
+
+1.  Inspect the public documents.
+2.  Calculate the migration shelf marks.
+3.  Locate the Annex Migration Index.
+4.  Identify restricted custody reference OPS-7315-B.
+5.  Retrieve the custody documents.
+6.  Ignore the invalid staging token.
+7.  Read the closure note to obtain the production flag.

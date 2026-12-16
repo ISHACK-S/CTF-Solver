@@ -1,0 +1,104 @@
+The Vantage Signal: Write-Up
+
+CTF: L3m0n, Chapter 2 | Category: Crypto | Difficulty: Medium | Author: CJ7
+Flag: L3m0n{544a32937e725883092952efe86ba8b9}
+
+1. Challenge summary
+
+We get a "transmission log" with six cipher fragments, each using a different classical cipher over the same 36-symbol alphabet a-z0-9 (index 0–35). The metadata block holds the keys. An assembly note says to concatenate the six decoded results in order "before doing anything else with them". A seventh, ciphertext-less "final voice" is hinted at, and a base64 "integrity tag" is bait.
+
+Every key is in the log itself. The only real difficulty is the last step.
+
+2. Alphabet and metadata
+
+All six voices use abcdefghijklmnopqrstuvwxyz0123456789. Useful metadata:
+
+Metadata	Used for
+Noise floor 0x2A	Voice 4 key
+Affine constants (5, 8) mod 36	Voice 6
+R.A. = 4 hours ("count in fours")	Voice 5
+Narrative text "as though it were orbit a key"	Voice 2 key
+Integrity tag (base64)	Decoy
+
+The tag decodes to CTF{NOT_THE_REAL_FLAG_KEEP_LOOKING}. The log itself says it was "logged separately", so it's not part of the signal.
+
+3. Decoding the six voices
+
+Voice 1: Polybius square (6×6)
+66 88 65 99 77 65 15
+Lay a-z0-9 into a 6×6 grid, using row then column, 1-indexed. 88, 99 and 77 aren't valid cells, so they're the "static" the analyst note mentions. The valid pairs 66 65 65 15 give 988e.
+
+Voice 2: Vigenère
+LNEFU, key orbit (found in the narrative: "as though it were orbit a key"). Subtracting the key index-wise over the 36-symbol alphabet gives 76d7b.
+
+Voice 3: Atbash over 36 symbols
+18DA77CF6
+Each symbol maps to its mirror, idx → 35 − idx (a↔9, b↔8, …). This gives ib69cc74d.
+
+Voice 4: XOR with the noise floor
+1c4e13 is hex bytes 1c 4e 13. XOR each with 0x2A to get 36 64 39, which is ASCII 6d9.
+
+Voice 5: Skip cipher
+HBR6OIGIF1CJFNOIB9MC0O2A
+"Count in fours" means the real symbols are every 4th character (the rest is noise). Starting at the first character and stepping by 4 gives hoffb0.
+
+Voice 6: Affine cipher mod 36
+72S7X with E(x) = 5x + 8 (mod 36). Since 5·29 = 145 ≡ 1 (mod 36), the decryption is D(y) = 29·(y − 8) mod 36. This gives fecfd.
+
+4. Assembly and the final voice
+
+Concatenate in order, as the assembly note says:
+
+988e | 76d7b | ib69cc74d | 6d9 | hoffb0 | fecfd
+→ 988e76d7bib69cc74d6d9hoffb0fecfd      (32 characters)
+
+This is not the flag yet. Three tells:
+
+The length is exactly 32, the length of an MD5 digest. The flag is probably 32 hex characters.
+Most pieces are already valid hex, but i, h and o are not.
+The note says to concatenate "before doing anything else with them", so another transformation is applied to the whole string.
+
+The "final voice" hint says the last layer isn't decoded from a ciphertext. It comes from "what this report already told you about itself", read from the top, "counting only what stands at the front of the room". That points at the narrative, which repeatedly says to count in fours. The first letters of the four narrative paragraphs spell V-O-I-D, a flavour clue, and the oh-four-hundred / 4-hour R.A. motif points to a shift of 4.
+
+I tested all 36 Caesar shifts over the a-z0-9 alphabet on the assembled string. Exactly one gives pure hex:
+
+shift −4  (≡ +32 mod 36):
+988e76d7bib69cc74d6d9hoffb0fecfd  →  544a32937e725883092952efe86ba8b9
+
+This also confirms the earlier choices. Voice 5 as hoffb0 is the only candidate that yields all-hex, and the odd characters i, h, o were never meant to be hex before the shift.
+
+5. Solve script
+python
+A = 'abcdefghijklmnopqrstuvwxyz0123456789'
+i = A.index
+
+# 1. Polybius 6x6 (1-indexed); drop invalid cells
+v1 = ''.join(A[(int(p[0])-1)*6 + int(p[1])-1]
+             for p in "66 88 65 99 77 65 15".split()
+             if all(c in '123456' for c in p))
+
+# 2. Vigenère, key 'orbit'
+key = 'orbit'
+v2 = ''.join(A[(i(c) - i(key[j % 5])) % 36] for j, c in enumerate('lnefu'))
+
+# 3. Atbash on 36 symbols
+v3 = ''.join(A[35 - i(c)] for c in '18da77cf6')
+
+# 4. XOR with 0x2A
+v4 = bytes(b ^ 0x2a for b in bytes.fromhex('1c4e13')).decode()
+
+# 5. Every 4th character
+v5 = 'hbr6oigif1cjfnoib9mc0o2a'[0::4]
+
+# 6. Affine mod 36: y = 5x + 8
+v6 = ''.join(A[(29 * (i(c) - 8)) % 36] for c in '72s7x')
+
+s = v1 + v2 + v3 + v4 + v5 + v6
+flag = ''.join(A[(i(c) - 4) % 36] for c in s)     # final voice: shift -4
+print(f"L3m0n{{{flag}}}")
+6. Takeaways
+Read the narrative as data. The lore holds keys (orbit) and parameters (count in fours) as well as flavour.
+The 36-symbol alphabet is the trap. Standard Polybius, Atbash and Vigenère tools assume 25–26 letters. The challenge only works if each cipher is reimplemented over a-z0-9.
+Use plausibility checks. Hex-validity and the 32-character length were the main way to confirm keys and offsets, since there is no oracle. They caught the wrong skip offset in voice 5 and exposed the missing final shift.
+Decoy: the base64 integrity tag is a deliberate red herring.
+Open point: I never found a rule that derives the −4 shift from the "front of the room" acrostic. The shift was identified by testing for hex output, so that part is empirical rather than derived. The correct step order is assemble first, then shift.

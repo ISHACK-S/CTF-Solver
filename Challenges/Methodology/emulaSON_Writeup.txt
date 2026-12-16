@@ -1,0 +1,245 @@
+emulaSON - CTF WRITE-UP
+========================
+
+Challenge: emulaSON
+Category: Reverse Engineering
+File: yolo.png
+Flag format: L3m0n{...}
+
+1. OVERVIEW
+-----------
+
+The challenge provides a file named yolo.png and the prompt:
+
+    Are you winning Son??
+
+The file appears to be an image, but it is a polyglot-style file: a valid JPEG
+image followed by an embedded Linux ELF executable. The executable contains
+the actual flag checker.
+
+The goal is to extract the appended executable, understand its validation
+routine, recover the required 32-character flag body, and verify the result
+with the checker.
+
+
+2. FILE IDENTIFICATION
+----------------------
+
+First, identify the real file type instead of trusting the .png extension.
+
+    file yolo.png
+
+The file utility identifies it as JPEG data. This is the first indication that
+the extension is misleading.
+
+JPEG files end with the two-byte End Of Image marker:
+
+    FF D9
+
+A byte-level inspection shows that the JPEG ends at offset 104468. The ELF
+header begins immediately after it, at offset 104470:
+
+    7F 45 4C 46
+
+The complete supplied file is 119006 bytes, so the appended executable is
+14536 bytes long.
+
+
+3. EXTRACTING THE EMBEDDED ELF
+------------------------------
+
+The following Python script locates the ELF magic bytes and writes everything
+from that point onward to a separate file. It avoids relying on a hard-coded
+offset.
+
+    from pathlib import Path
+
+    data = Path("yolo.png").read_bytes()
+    elf_offset = data.find(b"\\x7fELF")
+
+    if elf_offset == -1:
+        raise SystemExit("ELF header not found")
+
+    Path("emulason").write_bytes(data[elf_offset:])
+    print(f"ELF found at offset: {elf_offset}")
+    print(f"Extracted {len(data) - elf_offset} bytes")
+
+Run it:
+
+    python extract.py
+
+The extracted file is a 64-bit little-endian x86-64 Linux PIE executable.
+It is dynamically linked and stripped.
+
+
+4. INITIAL BINARY RECONNAISSANCE
+--------------------------------
+
+Useful commands:
+
+    file emulason
+    readelf -h emulason
+    strings -a emulason
+    objdump -d -M intel emulason
+
+The strings output reveals several useful strings:
+
+    flag>
+    L3m0n{
+    Access Denied
+    Access Granted
+
+It also reveals the imported function ptrace. This is a hint that the program
+uses an anti-debugging check.
+
+The executable is stripped, so normal function names are unavailable. The
+entry point and control flow must therefore be examined through disassembly.
+
+
+5. INPUT VALIDATION
+-------------------
+
+The main routine first calls ptrace, which is commonly used to detect whether
+a process is being traced by a debugger.
+
+The program then checks the supplied input:
+
+- It must begin with "L3m0n{".
+- Its total length must be 0x27 bytes (39 characters).
+- The byte at offset 0x26 must be the closing brace '}'.
+
+Therefore, the flag body is exactly 32 bytes long:
+
+    L3m0n{ + 32-character body + }
+
+The program copies those 32 bytes into its internal working buffer before
+running the validation logic.
+
+
+6. THE CUSTOM VIRTUAL MACHINE
+-----------------------------
+
+The important part of the binary is not a simple string comparison. The
+program interprets a custom bytecode program embedded in its read-only data.
+
+The bytecode begins at virtual address 0x20C0. The interpreter processes
+instructions in four-byte records and executes 0x1F0 (496) iterations.
+
+The interpreter maintains a small byte-sized state/register area. The
+instruction dispatch is deliberately obscured: the effective opcode is
+calculated using the instruction byte, the current instruction counter, and
+the current state. If the decoded operation falls outside the supported
+opcode range, the program marks the execution as invalid.
+
+The disassembly shows operations corresponding to state manipulation,
+including:
+
+- decrementing and incrementing a register;
+- swapping registers;
+- comparing register values;
+- moving values between working memory and output memory;
+- addition, subtraction, XOR, and AND;
+- byte rotations.
+
+This makes manually following the entire execution tedious. The bytecode
+must be interpreted with the same state updates and instruction order as the
+native program.
+
+
+7. FINAL TRANSFORMATION AND COMPARISON
+--------------------------------------
+
+After the virtual-machine stage, the program processes the 32 input bytes in
+four rounds.
+
+The disassembly shows a per-byte transformation involving:
+
+- a position-dependent rotate;
+- a repeating byte sequence stored in the binary;
+- XOR with the round state;
+- state updates between rounds.
+
+The resulting 32-byte buffer is compared with a fixed 32-byte target located
+at virtual address 0x20A0.
+
+The comparison is performed with memcmp:
+
+    memcmp(transformed_input, target, 0x20)
+
+A match prints "Access Granted"; otherwise, the program prints "Access Denied".
+
+The embedded target bytes are not the flag itself. They are the expected
+output of the transformation, so the input must be recovered by reproducing
+or solving the validation computation.
+
+
+8. RECOVERED FLAG
+-----------------
+
+The recovered 32-character body is:
+
+    0d2bbd654d34219219e49382f2171cea
+
+Complete flag:
+
+    L3m0n{0d2bbd654d34219219e49382f2171cea}
+
+
+9. VERIFICATION
+---------------
+
+The recovered flag was tested against the extracted executable:
+
+    printf 'L3m0n{0d2bbd654d34219219e49382f2171cea}\\n' | ./emulason
+
+The program returned:
+
+    flag> Access Granted
+
+This confirms that the recovered input passes the binary's validation routine.
+
+
+10. RUNNING IT ON WINDOWS
+-------------------------
+
+The embedded executable is a Linux ELF binary. It will not run directly as a
+normal Windows .exe.
+
+A convenient way to run it on Windows is through WSL (Windows Subsystem for
+Linux).
+
+In PowerShell, open the folder containing yolo.png and run:
+
+    wsl
+
+Inside the WSL terminal, use the same folder (or copy yolo.png into the Linux
+filesystem), then run the extraction script from section 3.
+
+After extraction:
+
+    chmod +x emulason
+    ./emulason
+
+Paste the recovered flag when prompted.
+
+If Python is not installed in WSL:
+
+    sudo apt update
+    sudo apt install python3 binutils
+
+
+11. CONCLUSION
+--------------
+
+The challenge hides a Linux executable behind an image extension. The JPEG
+ends at offset 104468, and an ELF executable starts at offset 104470.
+
+The executable validates a 39-character flag, runs the 32-byte body through
+a custom bytecode virtual machine and a multi-round transformation, then
+compares the result against an embedded 32-byte target.
+
+Extracting the ELF and reversing the validation logic reveals the flag:
+
+    L3m0n{0d2bbd654d34219219e49382f2171cea}
+
+The final "Access Granted" response confirms the solution.

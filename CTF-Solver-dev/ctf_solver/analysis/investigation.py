@@ -1,0 +1,571 @@
+"""Bounded, evidence-driven investigation over artifacts in one session workspace."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import stat
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .orchestrator import ENGINES, classify_file
+
+REGISTERED_STEP_OPERATIONS = {
+    "crypto.text", "forensics.file", "reverse_engineering.file",
+    "reverse_engineering.disassemble", "reverse_engineering.native_tools", "pwn.file", "web.file", "misc.file",
+}
+DEFAULT_BUDGETS = {
+    "max_iterations": 32,
+    "max_operations_per_artifact": 4,
+    "max_execution_seconds": 90,
+    "max_subprocess_output_bytes": 65536,
+    "max_generated_artifacts": 4,
+    "max_nested_processing_depth": 2,
+    "max_evidence_handoff_bytes": 32768,
+}
+_BUDGET_BOUNDS = {
+    "max_iterations": (1, 128),
+    "max_operations_per_artifact": (1, 12),
+    "max_execution_seconds": (1, 300),
+    "max_subprocess_output_bytes": (1024, 1024 * 1024),
+    "max_generated_artifacts": (1, 32),
+    "max_nested_processing_depth": (0, 3),
+    "max_evidence_handoff_bytes": (256, 256 * 1024),
+}
+_FLAG = re.compile(r"(?i)(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_-]{1,31}\{[!-~]{1,256}\}")
+_ENCODED = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9+/=_-]{16,2048}(?![A-Za-z0-9])")
+
+
+def normalize_budgets(value: object) -> dict[str, int]:
+    if value is None:
+        return dict(DEFAULT_BUDGETS)
+    if not isinstance(value, dict) or set(value) - set(DEFAULT_BUDGETS):
+        raise ValueError("budgets must contain only documented integer limits")
+    result = dict(DEFAULT_BUDGETS)
+    for name, raw in value.items():
+        low, high = _BUDGET_BOUNDS[name]
+        if type(raw) is not int or not low <= raw <= high:
+            raise ValueError(f"{name} must be an integer from {low} through {high}")
+        result[name] = raw
+    return result
+
+
+def run_investigation(workspace: Path, parameters: dict[str, Any], execute: Any,
+                      available: Any = None) -> dict[str, Any]:
+    """Plan and run only registered static analysis operations.
+
+    `execute` is the registry's typed dispatcher; no command strings are accepted.
+    A handoff is represented as bounded in-memory text and is never materialized
+    as an arbitrary filesystem artifact.
+    """
+    if not isinstance(parameters, dict):
+        return _error("invalid_arguments", "investigation parameters must be an object")
+    try:
+        budgets = normalize_budgets(parameters.get("budgets"))
+        requested_files = parameters.get("filenames")
+        requested_engines = parameters.get("engines")
+        investigation_id = str(uuid.UUID(parameters["investigation_id"])) if parameters.get("investigation_id") else str(uuid.uuid4())
+        cancellation_event = parameters.get("_cancellation_event")
+        if cancellation_event is not None and not isinstance(cancellation_event, threading.Event):
+            raise ValueError("invalid internal cancellation token")
+        if requested_files is not None and (
+            not isinstance(requested_files, list)
+            or any(not isinstance(name, str) for name in requested_files)
+        ):
+            raise ValueError("filenames must be a list of relative artifact paths")
+        if requested_engines is not None and (
+            not isinstance(requested_engines, list)
+            or any(not isinstance(name, str) for name in requested_engines)
+            or not set(requested_engines) <= ENGINES
+            or not requested_engines
+        ):
+            raise ValueError("engines must be a list of supported specialist names")
+    except ValueError as error:
+        return _error("invalid_arguments", str(error))
+
+    started = time.monotonic()
+    root = workspace.resolve(strict=True)
+    try:
+        files, depth_skipped = _inventory(root, requested_files, budgets["max_nested_processing_depth"])
+    except (OSError, ValueError) as error:
+        return _error("invalid_arguments", str(error))
+    if not files:
+        return _error("invalid_arguments", "session contains no eligible challenge artifacts")
+
+    selected = set(requested_engines or ENGINES)
+    from .registry import ANALYSIS_OPERATIONS
+    allowed_operations = REGISTERED_STEP_OPERATIONS & set(ANALYSIS_OPERATIONS)
+    trace: list[dict[str, Any]] = []
+    findings: list[dict[str, Any]] = []
+    hypotheses: dict[str, dict[str, Any]] = {}
+    candidates: dict[str, dict[str, Any]] = {}
+    visited: set[tuple[str, str, str]] = set()
+    completed_operations: set[str] = set()
+    completed_actions: set[tuple[str, str]] = set()
+    artifact_operations: dict[str, int] = {}
+    available = available or (lambda operation: operation in REGISTERED_STEP_OPERATIONS and operation != "reverse_engineering.disassemble")
+    queue = _initial_plan(root, files, selected, available)
+    queued: set[tuple[str, str, str]] = set()
+    operation_states: list[dict[str, Any]] = []
+    for action in queue:
+        queued.add(_action_key(action))
+        operation_states.append({"operation_id": action.get("operation_id"), "operation": action["operation"],
+                                 "source_file": action["source_file"], "state": "queued", "transitions": ["queued"]})
+        _propose_hypothesis(hypotheses, action, "Artifact type and available registered analyzer")
+
+    stopping_reason = "operation_queue_exhausted"
+    inventory_categories = sorted({category for item in files for category in item["categories"]})
+    iterations = 0
+    while queue and iterations < budgets["max_iterations"]:
+        if cancellation_event and cancellation_event.is_set():
+            stopping_reason = "cancelled"
+            for pending in queue:
+                row = next((item for item in operation_states if item.get("operation") == pending["operation"] and item.get("source_file") == pending["source_file"] and item.get("state") == "queued"), None)
+                if row is None:
+                    row = {"operation": pending["operation"], "source_file": pending["source_file"], "transitions": ["queued"]}
+                    operation_states.append(row)
+                row["state"] = "cancelled"; row["transitions"].append("cancelled")
+            queue.clear()
+            break
+        if time.monotonic() - started >= budgets["max_execution_seconds"]:
+            stopping_reason = "execution_time_budget_exhausted"
+            break
+        # Highest-priority evidence handoffs are inserted at the front; the queue
+        # remains deterministic for equally ranked artifact-driven operations.
+        action = queue.pop(0)
+        required_operation = action.get("requires_operation_id")
+        if required_operation and required_operation not in completed_operations:
+            _record_rejection(trace, action, "required parent operation did not complete")
+            _set_state(operation_states, action, "failed", "dependency_failed")
+            continue
+        required_action = action.get("requires_operation")
+        if required_action and (action["source_file"], required_action) not in completed_actions:
+            _record_rejection(trace, action, "required prerequisite operation did not complete")
+            _set_state(operation_states, action, "failed", "dependency_failed")
+            continue
+        key = _action_key(action)
+        if key in visited:
+            continue
+        file_id, operation, input_digest = key
+        if operation not in allowed_operations:
+            # Defensive invariant: planner output can never become a shell command.
+            stopping_reason = "planner_operation_not_registered"
+            break
+        state_row = next((row for row in operation_states if row.get("operation") == operation and row.get("source_file") == action["source_file"] and row.get("state") == "queued"), None)
+        if state_row is None:
+            state_row = {"operation": operation, "source_file": action["source_file"], "state": "queued", "transitions": ["queued"]}
+            operation_states.append(state_row)
+        state_row["operation_id"] = action.get("operation_id")
+        state_row["state"] = "running"
+        state_row["transitions"].append("running")
+        if artifact_operations.get(file_id, 0) >= budgets["max_operations_per_artifact"]:
+            _record_rejection(trace, action, "per-artifact operation budget exhausted")
+            _set_state(operation_states, action, "failed", "operation_budget_exhausted")
+            continue
+        visited.add(key)
+        action["operation_id"] = f"{investigation_id}:{iterations + 1}"
+        artifact_operations[file_id] = artifact_operations.get(file_id, 0) + 1
+        iterations += 1
+        hypothesis = _propose_hypothesis(hypotheses, action, action["rationale"])
+        hypothesis["status"] = "under_investigation"
+        timestamp = _now()
+        op_started = time.monotonic()
+        step_parameters = dict(action["parameters"])
+        step_parameters["_remaining_seconds"] = max(.1, budgets["max_execution_seconds"] - (op_started - started))
+        step_parameters["_output_limit_bytes"] = budgets["max_subprocess_output_bytes"]
+        step_parameters["_cancellation_event"] = cancellation_event
+        try:
+            result = execute(operation, step_parameters)
+        except Exception as error:
+            result = {"success": False, "status": "analysis_error", "findings": [], "error": type(error).__name__}
+        elapsed = time.monotonic() - op_started
+        result = _bound_result(result, budgets["max_subprocess_output_bytes"])
+        step_findings = result.get("findings", []) if isinstance(result, dict) else []
+        if not isinstance(step_findings, list):
+            step_findings = []
+        enriched: list[dict[str, Any]] = []
+        for item in step_findings:
+            if not _valid_finding(item):
+                continue
+            finding = dict(item)
+            finding.setdefault("source_file", action["source_file"])
+            finding.setdefault("engine", operation.split(".", 1)[0])
+            finding["evidence_source"] = action["source_file"]
+            finding["artifact_sha256"] = action["artifact_sha256"]
+            finding["operation_id"] = f"{investigation_id}:{iterations}"
+            finding["timestamp"] = timestamp
+            finding.setdefault("supporting_findings", [])
+            finding.setdefault("contradicting_findings", [])
+            finding.setdefault("related_hypotheses", [hypothesis["hypothesis_id"]])
+            finding["independently_reproduced"] = False
+            enriched.append(finding)
+        findings = _dedupe_findings(findings + enriched)
+        step_success = bool(isinstance(result, dict) and result.get("success"))
+        final_state = ("cancelled" if result.get("status") == "cancelled" else
+                       "timed_out" if result.get("status") in {"timeout", "timed_out"} else
+                       "completed" if step_success else "failed")
+        state_row.update(state=final_state, duration_seconds=round(elapsed, 4), status=result.get("status"))
+        state_row["transitions"].append(final_state)
+        hypothesis["status"] = "supported" if enriched else ("rejected" if not step_success else "under_investigation")
+        if enriched:
+            hypothesis["supporting_findings"] = _dedupe(hypothesis["supporting_findings"] + [x.get("finding_id") or x["operation_id"] for x in enriched])
+        trace.append({
+            "iteration": iterations, "operation_id": f"{investigation_id}:{iterations}",
+            "operation": operation, "source_file": action["source_file"],
+            "artifact_sha256": action["artifact_sha256"], "input_sha256": input_digest,
+            "timestamp": timestamp, "duration_seconds": round(elapsed, 4),
+            "status": result.get("status", "failed") if isinstance(result, dict) else "malformed_result",
+            "state": final_state,
+            "success": step_success, "finding_count": len(enriched),
+            "output_truncated": bool(result.get("output_truncated")) if isinstance(result, dict) else False,
+            "handoff_from": action.get("handoff_from"), "hypothesis_id": hypothesis["hypothesis_id"],
+            "requires_operation_id": action.get("requires_operation_id"),
+            "handoff_evidence_id": action.get("handoff_evidence_id"),
+        })
+        if step_success:
+            completed_operations.add(f"{investigation_id}:{iterations}")
+            completed_actions.add((action["source_file"], operation))
+        _collect_candidates(candidates, result, action, operation)
+
+        if final_state == "cancelled" or (cancellation_event and cancellation_event.is_set()):
+            stopping_reason = "cancelled"
+            for pending in queue:
+                _set_state(operation_states, pending, "cancelled", "cancelled")
+            queue.clear()
+            break
+        if elapsed >= budgets["max_execution_seconds"] or time.monotonic() - started >= budgets["max_execution_seconds"]:
+            stopping_reason = "execution_time_budget_exhausted"
+            break
+
+        handoffs = _handoff_actions(action, enriched, files, selected, budgets, queued, visited)
+        for handoff in handoffs:
+            handoff_key = _action_key(handoff)
+            if handoff_key in queued or handoff_key in visited:
+                continue
+            queued.add(handoff_key)
+            _propose_hypothesis(hypotheses, handoff, handoff["rationale"])
+            queue.insert(0, handoff)
+
+    if stopping_reason == "cancelled":
+        pass
+    elif queue and iterations >= budgets["max_iterations"]:
+        stopping_reason = "iteration_budget_exhausted"
+    elif not queue and iterations == 0:
+        stopping_reason = "no_registered_operations_for_artifacts"
+    elif not queue and candidates:
+        stopping_reason = "candidate_found_investigation_completed_unverified"
+
+    _mark_independent_candidates(candidates, trace)
+    from ..checkers import discover_checkers
+    checker_candidates = discover_checkers(root, [item["path"] for item in files])
+    report = {
+        "success": True,
+        "status": "cancelled" if stopping_reason == "cancelled" else ("completed" if not stopping_reason.endswith("exhausted") else "budget_exhausted"),
+        "investigation_id": investigation_id,
+        "classification": inventory_categories,
+        "inventory": files,
+        "skipped_artifacts": depth_skipped,
+        "operations_performed": trace,
+        "operation_states": operation_states,
+        "findings": findings,
+        "hypothesis_updates": list(hypotheses.values()),
+        "cross_engine_handoffs": [item for item in trace if item.get("handoff_from")],
+        "candidate_flags": list(candidates.values()),
+        "verification_status": "unverified",
+        "stopping_reason": stopping_reason,
+        "budget": budgets,
+        "generated_artifacts": [f"Reports/Investigation-{investigation_id}.json"],
+        "elapsed_seconds": round(time.monotonic() - started, 4),
+        "checker_lifecycle": {"candidates": checker_candidates, "approval_supported": False,
+            "execution_supported": False, "reason": "Challenge-provided checkers are untrusted executable code; this version does not execute them."},
+    }
+    report["report_reference"] = f"Reports/Investigation-{investigation_id}.json"
+    storage_quota = parameters.get("_storage_quota_bytes", 512 * 1024 * 1024)
+    if type(storage_quota) is not int or storage_quota < 0:
+        return _error("invalid_arguments", "invalid service storage quota")
+    try:
+        report_path = _write_report(root, investigation_id, report, storage_quota)
+    except ValueError as error:
+        return _error("quota_exceeded" if "quota" in str(error) else "storage_error", str(error))
+    report["report_reference"] = report_path
+    return report
+
+
+def _inventory(root: Path, requested: list[str] | None, max_nested_depth: int) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    candidates = requested if requested is not None else [
+        path.relative_to(root).as_posix() for path in root.rglob("*")
+        if path.is_file() and not path.is_symlink() and path.name != ".session.json"
+        and not (path.relative_to(root).parts[0].lower() == "reports" if path.relative_to(root).parts else False)
+    ]
+    if len(candidates) > 256:
+        raise ValueError("challenge exceeds analysis file count limit")
+    result = []
+    skipped = []
+    total = 0
+    for relative in candidates:
+        normalized = relative.replace("\\", "/")
+        if not normalized or normalized.startswith("/") or ":" in normalized or any(part in {"", ".", ".."} for part in normalized.split("/")):
+            raise ValueError("artifact path must be relative and normalized")
+        nested_depth = sum(part.lower().endswith("_extracted") for part in normalized.split("/")[:-1])
+        if nested_depth > max_nested_depth:
+            skipped.append({"filename": normalized, "reason": "maximum nested extraction depth exceeded"})
+            continue
+        lexical_path = root / Path(*normalized.split("/"))
+        cursor = lexical_path
+        while cursor != root and root in cursor.parents:
+            if _is_reparse_or_symlink(cursor):
+                raise ValueError("symbolic links and reparse points are not valid investigation artifacts")
+            cursor = cursor.parent
+        path = lexical_path.resolve(strict=True)
+        if root not in path.parents or not path.is_file():
+            raise ValueError("artifact path is outside the challenge workspace or is not a regular file")
+        size = path.stat().st_size
+        total += size
+        if size > 32 * 1024 * 1024 or total > 256 * 1024 * 1024:
+            raise ValueError("challenge exceeds analysis size limits")
+        item = classify_file(path, normalized)
+        item["format"] = _format_hint(path, item["header_hex"])
+        result.append(item)
+    return result, skipped
+
+
+def _format_hint(path: Path, header_hex: str) -> str:
+    head = bytes.fromhex(header_hex)
+    if head.startswith(b"\x7fELF"): return "elf"
+    if head.startswith(b"MZ"): return "pe_or_dos"
+    if head.startswith(b"PK\x03\x04"): return "zip_or_apk"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"): return "png"
+    if head.startswith(b"\xff\xd8\xff"): return "jpeg"
+    if head.startswith((b"\xd4\xc3\xb2\xa1", b"\xa1\xb2\xc3\xd4", b"\x0a\x0d\x0d\x0a")): return "pcap_or_pcapng"
+    if path.suffix.lower() in {".html", ".htm"}: return "html"
+    if path.suffix.lower() == ".js": return "javascript"
+    if path.suffix.lower() == ".apk": return "apk"
+    return "text_or_unknown"
+
+
+def _initial_plan(root: Path, files: list[dict[str, Any]], selected: set[str], available: Any) -> list[dict[str, Any]]:
+    actions = []
+    for item in files:
+        categories = set(item["categories"])
+        path = item["path"]
+        digest = item["sha256"]
+        applicable: list[tuple[str, str]] = []
+        if "forensics" in categories: applicable.append(("forensics.file", "recognized forensic signature or archive type"))
+        if "reverse_engineering" in categories: applicable.append(("reverse_engineering.file", "executable, APK, or native binary signature/type"))
+        if item["format"] in {"elf", "pe_or_dos"} and "reverse_engineering" in selected and available("reverse_engineering.native_tools"):
+            applicable.append(("reverse_engineering.native_tools", "GNU binutils capability is registered and available for bounded static output"))
+        if item["format"] in {"elf", "pe_or_dos"} and "reverse_engineering" in selected and available("reverse_engineering.disassemble"):
+            applicable.append(("reverse_engineering.disassemble", "registered objdump passed availability checks for bounded static disassembly"))
+        if ("pwn" in categories and path.lower().endswith((".c", ".h", ".cpp", ".cc", ".rs"))) or item["format"] in {"elf", "pe_or_dos"}:
+            applicable.append(("pwn.file", "source or executable is eligible for static pwn triage"))
+        if "web" in categories: applicable.append(("web.file", "web source or response indicators are present"))
+        if "crypto" in categories: applicable.append(("crypto.text", "text/cipher artifact is eligible for bounded cryptanalysis"))
+        if categories == {"misc"}: applicable.append(("misc.file", "no more specific specialist category matched"))
+        for operation, rationale in applicable:
+            engine = "crypto" if operation == "crypto.text" else operation.split(".", 1)[0]
+            if engine not in selected:
+                continue
+            parameters = {"filename": path} if operation != "crypto.text" else {"text": _read_text(root / Path(*path.split("/"))), "source_file": path}
+            if operation == "crypto.text" and not parameters["text"]:
+                continue
+            priority = {"forensics.file": 100 if item["format"] in {"pcap_or_pcapng", "zip_or_apk"} else 75,
+                        "reverse_engineering.file": 95 if item["format"] in {"apk", "elf", "pe_or_dos"} else 70,
+                        "reverse_engineering.native_tools": 83,
+                        "web.file": 90, "crypto.text": 85, "pwn.file": 65, "misc.file": 40}.get(operation, 20)
+            action = _make_action(item, operation, parameters, rationale, digest, priority=priority)
+            if operation in {"reverse_engineering.disassemble", "reverse_engineering.native_tools"}:
+                action["requires_operation"] = "reverse_engineering.file"
+                action["requires_source_file"] = path
+            actions.append(action)
+    return sorted(actions, key=lambda action: (-action["priority"], action["source_file"], action["operation"]))
+
+
+def _read_text(path: Path) -> str:
+    try:
+        data = path.read_bytes()[:65536]
+    except OSError:
+        return ""
+    if not data or b"\x00" in data:
+        return ""
+    text = data.decode("utf-8", "replace")
+    printable = sum(ch.isprintable() or ch in "\r\n\t" for ch in text)
+    return text if printable / max(1, len(text)) >= .85 else ""
+
+
+def _make_action(item: dict[str, Any], operation: str, parameters: dict[str, Any], rationale: str, digest: str, **extra: Any) -> dict[str, Any]:
+    return {"file_id": item["path"], "source_file": item["path"], "artifact_sha256": item["sha256"],
+            "operation": operation, "parameters": parameters, "rationale": rationale,
+            "input_sha256": digest, **extra}
+
+
+def _action_key(action: dict[str, Any]) -> tuple[str, str, str]:
+    return action["file_id"], action["operation"], action["input_sha256"]
+
+
+def _handoff_actions(action: dict[str, Any], findings: list[dict[str, Any]], files: list[dict[str, Any]], selected: set[str], budgets: dict[str, int], queued: set[tuple[str, str, str]], visited: set[tuple[str, str, str]]) -> list[dict[str, Any]]:
+    producer = action["operation"].split(".", 1)[0]
+    if producer not in {"forensics", "reverse_engineering", "web", "misc"} or "crypto" not in selected:
+        return []
+    output = []
+    seen_values: set[str] = set()
+    used = 0
+    for finding in findings:
+        for value in _leaf_strings(finding.get("evidence", {})):
+            for candidate in _ENCODED.findall(value):
+                candidate = candidate.strip("=_-")
+                if len(candidate) < 16 or candidate in seen_values:
+                    continue
+                encoded = candidate.encode("utf-8")
+                if used + len(encoded) > budgets["max_evidence_handoff_bytes"]:
+                    return output
+                seen_values.add(candidate); used += len(encoded)
+                item = next(row for row in files if row["path"] == action["source_file"])
+                handoff = _make_action(item, "crypto.text", {"text": candidate, "source_file": action["source_file"]},
+                    f"{producer} produced an encoded-looking value in finding evidence", hashlib.sha256(encoded).hexdigest(),
+                    handoff_from=producer, handoff_evidence_id=finding.get("finding_id") or action.get("operation_id"),
+                    requires_operation_id=action.get("operation_id"), priority=110)
+                if _action_key(handoff) not in queued and _action_key(handoff) not in visited:
+                    output.append(handoff)
+    return output
+
+
+def _leaf_strings(value: Any, limit: int = 200) -> list[str]:
+    output: list[str] = []
+    def visit(node: Any) -> None:
+        if len(output) >= limit: return
+        if isinstance(node, str): output.append(node[:4096])
+        elif isinstance(node, dict):
+            for key, child in list(node.items())[:100]: visit(child)
+        elif isinstance(node, list):
+            for child in node[:100]: visit(child)
+    visit(value)
+    return output
+
+
+def _valid_finding(value: Any) -> bool:
+    if not isinstance(value, dict):
+        return False
+    if not isinstance(value.get("evidence", {}), dict):
+        return False
+    confidence = value.get("confidence")
+    if confidence is not None and (type(confidence) not in (int, float) or not 0 <= confidence <= 1):
+        return False
+    return all(isinstance(value.get(key, ""), str) for key in ("description", "analysis_method", "source_file")) and bool(value.get("description")) and bool(value.get("analysis_method"))
+
+
+def _propose_hypothesis(store: dict[str, dict[str, Any]], action: dict[str, Any], rationale: str) -> dict[str, Any]:
+    key = f"{action['source_file']}|{action['operation']}|{action['input_sha256']}"
+    if key not in store:
+        store[key] = {"hypothesis_id": hashlib.sha256(key.encode()).hexdigest()[:16], "statement": f"{action['operation']} may reveal useful evidence in {action['source_file']}", "status": "proposed", "rationale": rationale, "supporting_findings": [], "contradicting_findings": [], "related_operations": [action["operation"]], "evidence_source": action["source_file"], "artifact_sha256": action["artifact_sha256"]}
+    return store[key]
+
+
+def _collect_candidates(store: dict[str, dict[str, Any]], result: Any, action: dict[str, Any], operation: str) -> None:
+    if not isinstance(result, dict): return
+    for candidate in result.get("candidate_flags", []):
+        if not isinstance(candidate, dict) or not isinstance(candidate.get("value"), str): continue
+        value = candidate["value"]
+        record = store.setdefault(value, {"value": value, "source_file": candidate.get("source_file", action["source_file"]), "evidence_sources": [], "candidate_extracted": True, "flag_format_status": "valid" if _FLAG.fullmatch(value) else "not_validated", "independently_reproduced": False, "challenge_checker_verified": False, "verification_status": "unverified"})
+        record["evidence_sources"].append({"operation": operation, "artifact_sha256": action["artifact_sha256"], "timestamp": _now(), "confidence": candidate.get("confidence"), "analysis_method": candidate.get("analysis_method")})
+
+
+def _mark_independent_candidates(candidates: dict[str, dict[str, Any]], trace: list[dict[str, Any]]) -> None:
+    del trace
+    for item in candidates.values():
+        distinct_engines = {str(e.get("operation", "")).split(".", 1)[0] for e in item["evidence_sources"]}
+        item["independently_reproduced"] = len(distinct_engines) > 1
+        item["status"] = "independently_reproduced" if item["independently_reproduced"] else ("format_validated_candidate" if item["flag_format_status"] == "valid" else "candidate_extracted")
+
+
+def _bound_result(result: Any, byte_limit: int) -> dict[str, Any]:
+    if not isinstance(result, dict):
+        return {"success": False, "status": "malformed_result", "findings": [], "error": "operation returned a non-object result"}
+    compact = json.dumps(result, ensure_ascii=True, default=str)
+    if len(compact.encode("utf-8")) <= byte_limit:
+        return result
+    result = json.loads(json.dumps(result, default=str))
+    for key in ("findings", "candidate_flags", "candidates"):
+        if isinstance(result.get(key), list): result[key] = result[key][:32]
+    result["output_truncated"] = True
+    limit = max(128, byte_limit // 8)
+    _truncate_strings(result, limit)
+    while len(json.dumps(result, ensure_ascii=True).encode("utf-8")) > byte_limit and result.get("findings"):
+        result["findings"].pop()
+    if len(json.dumps(result, ensure_ascii=True).encode("utf-8")) > byte_limit:
+        return {"success": bool(result.get("success")), "status": result.get("status", "analyzed"), "findings": [], "candidate_flags": [], "output_truncated": True}
+    return result
+
+
+def _truncate_strings(value: Any, limit: int) -> None:
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if isinstance(child, str) and len(child.encode("utf-8", "replace")) > limit:
+                value[key] = child[:limit] + "…[truncated]"
+            else: _truncate_strings(child, limit)
+    elif isinstance(value, list):
+        for child in value: _truncate_strings(child, limit)
+
+
+def _write_report(root: Path, investigation_id: str, report: dict[str, Any], storage_quota: int) -> str:
+    serialized = json.dumps(report, indent=2, ensure_ascii=False).encode("utf-8")
+    used = sum(path.stat().st_size for path in root.rglob("*") if path.is_file() and not path.is_symlink())
+    if used + len(serialized) > storage_quota:
+        raise ValueError("session storage quota exceeded while saving investigation report")
+    directory = root / "Reports"
+    if (directory.exists() or directory.is_symlink()) and _is_reparse_or_symlink(directory):
+        raise ValueError("report directory must not be a symbolic link or reparse point")
+    directory.mkdir(exist_ok=True)
+    if root not in directory.resolve().parents:
+        raise ValueError("report directory escapes session workspace")
+    path = directory / f"Investigation-{investigation_id}.json"
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(serialized.decode("utf-8"))
+    return path.relative_to(root).as_posix()
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    reparse_attribute = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(getattr(info, "st_file_attributes", 0) & reparse_attribute)
+
+
+def _record_rejection(trace: list[dict[str, Any]], action: dict[str, Any], reason: str) -> None:
+    trace.append({"operation": action["operation"], "source_file": action["source_file"], "status": "not_run", "reason": reason})
+
+
+def _set_state(states: list[dict[str, Any]], action: dict[str, Any], state: str, status: str) -> None:
+    row = next((item for item in states if item.get("operation") == action["operation"] and item.get("source_file") == action["source_file"] and item.get("state") == "queued"), None)
+    if row is None:
+        row = {"operation": action["operation"], "source_file": action["source_file"], "transitions": ["queued"]}
+        states.append(row)
+    row.update(state=state, status=status)
+    row.setdefault("transitions", ["queued"]).append(state)
+
+
+def _dedupe(values: list[Any]) -> list[Any]:
+    return list(dict.fromkeys(values))
+
+
+def _dedupe_findings(values: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    output = []; seen = set()
+    for item in values:
+        key = (item.get("analysis_method"), item.get("source_file"), json.dumps(item.get("evidence"), sort_keys=True, default=str))
+        if key not in seen: seen.add(key); output.append(item)
+    return output
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _error(status: str, message: str) -> dict[str, Any]:
+    return {"success": False, "status": status, "findings": [], "candidate_flags": [], "error": message}

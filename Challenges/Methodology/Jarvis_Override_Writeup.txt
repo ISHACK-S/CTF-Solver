@@ -1,0 +1,229 @@
+JARVIS OVERRIDE — CTF WRITE-UP
+================================
+
+Challenge: Jarvis Override
+Category: Pwn
+Service: h1.inst.l3m0nctf.xyz:30009
+Binary: jarvis (ELF 64-bit, x86-64, PIE, stripped)
+Flag: L3m0n{de53581d1f7dcaff8d11d7176fb91746}
+
+OVERVIEW
+--------
+
+The challenge presents a menu-driven JARVIS service. The goal is to bypass
+its command integrity check and redirect a command callback to a hidden
+routine that reads /app/flag.txt.
+
+The important bugs are:
+
+1. A protocol display operation prints a protocol structure as a C string,
+   allowing a leak of the callback pointer and therefore the PIE base.
+2. The Edit Command operation checks only whether the requested length is
+   greater than 24. It does not reject negative values.
+3. The negative length is passed to read(), where it is converted to a
+   very large unsigned size_t. This allows the command object to be
+   overwritten, including its callback pointer.
+
+STEP 1 — SOLVE THE PROOF OF WORK
+-------------------------------
+
+Each connection prints a fresh token and asks for a string S such that:
+
+    SHA256(token || S)
+
+starts with 21 zero bits.
+
+The token changes on each connection, so the solution must be calculated
+again every time.
+
+For a SHA-256 digest represented as 32 bytes, 21 leading zero bits means:
+
+    digest[0] == 0
+    digest[1] == 0
+    digest[2] < 8
+
+A simple Python solver is:
+
+    import hashlib
+
+    token = b"THE_TOKEN_FROM_THIS_CONNECTION"
+    solution = 0
+
+    while True:
+        candidate = str(solution).encode()
+        digest = hashlib.sha256(token + candidate).digest()
+
+        if digest[0] == 0 and digest[1] == 0 and digest[2] < 8:
+            print(candidate.decode())
+            print(digest.hex())
+            break
+
+        solution += 1
+
+Submit the resulting decimal string at the auth> prompt. Keep the same
+connection open after authentication.
+
+STEP 2 — LEAK THE PIE BASE THROUGH THE PROTOCOL
+-----------------------------------------------
+
+The Register Protocol routine allocates a 0x20-byte structure.
+
+Its relevant layout is:
+
+    offset 0x00: 16-byte protocol name
+    offset 0x10: 8-byte version
+    offset 0x18: 8-byte callback pointer
+
+The name is read as exactly 16 bytes, so it is not automatically
+NUL-terminated. The callback is initialized to the function at binary
+offset 0x1da0.
+
+Register a protocol using:
+
+    Name:    P repeated 16 times
+    Version: 4702111234474983745
+
+The decimal version value is 0x4141414141414141. In memory, it becomes
+eight ASCII 'A' bytes.
+
+The Show Protocol routine formats the protocol name with an unbounded
+%s. Since the name and version contain no NUL byte, the output continues
+past them and exposes the callback pointer.
+
+The leaked pointer is:
+
+    PIE_base + 0x1da0
+
+Recover the PIE base with:
+
+    PIE_base = leaked_callback - 0x1da0
+
+The result should be page-aligned (its lowest 12 bits should be zero).
+
+STEP 3 — CREATE A COMMAND WITH THE REQUIRED MAGIC VALUE
+-------------------------------------------------------
+
+The Issue Command routine allocates a 0x28-byte command structure.
+
+Its layout is:
+
+    offset 0x00–0x17: 24 bytes of user-controlled command data
+    offset 0x18–0x1f: integrity value
+    offset 0x20–0x27: callback pointer
+
+The first 24 bytes are read from the user. The program then writes its
+expected integrity value at offset 0x18 and initializes the callback at
+offset 0x20 to the normal command handler.
+
+The hidden flag-reading function checks for this 64-bit magic value at
+offset 0x10 of the command data:
+
+    0x9c4e17b3a5d2680f
+
+Create a command whose 24-byte input is:
+
+    b"A" * 16 + p64(0x9c4e17b3a5d2680f)
+
+On x86-64, p64 means an 8-byte little-endian packing operation.
+
+STEP 4 — PRESERVE THE INTEGRITY VALUE
+-------------------------------------
+
+Use Show Command with command index 0.
+
+The command display prints up to 32 bytes from the command structure.
+This reveals:
+
+    bytes 0x00–0x0f: command data
+    bytes 0x10–0x17: magic value
+    bytes 0x18–0x1f: integrity value
+
+Save these exact 32 bytes. They must be preserved in the overwrite,
+otherwise the execution routine's integrity comparison will fail.
+
+STEP 5 — EXPLOIT THE NEGATIVE-LENGTH BUG
+----------------------------------------
+
+The Edit Command routine reads a signed integer length and checks:
+
+    if (length > 24):
+        reject
+
+There is no corresponding check for:
+
+    length < 0
+
+The length is then passed to a helper that calls:
+
+    read(0, command, length)
+
+Because read() takes an unsigned size_t, a value of -1 becomes a huge
+positive length. The read can therefore overwrite fields beyond the
+24-byte command data area.
+
+Select Edit Command, choose command index 0, and enter:
+
+    Payload length: -1
+
+Then send a 40-byte payload:
+
+    original_32_bytes + p64(PIE_base + 0x1e3a)
+
+The first 32 bytes preserve the command data, magic value, and integrity
+value. The final 8 bytes replace the callback pointer.
+
+The target address is:
+
+    PIE_base + 0x1e3a
+
+STEP 6 — EXECUTE THE MODIFIED COMMAND
+-------------------------------------
+
+Select Execute Command and enter command index 0.
+
+The execution routine:
+
+1. Compares the command's integrity field at offset 0x18 against the
+   expected global integrity value.
+2. If they match, loads the function pointer at offset 0x20.
+3. Calls that function with the command structure as its argument.
+
+Because the overwrite preserved the integrity field, the check passes.
+The callback now points to the hidden routine at offset 0x1e3a.
+
+That routine checks the magic value at command offset 0x10, opens
+/app/flag.txt, reads the file, and prints its contents.
+
+FINAL FLAG
+----------
+
+    L3m0n{de53581d1f7dcaff8d11d7176fb91746}
+
+ROOT CAUSE / LESSONS
+--------------------
+
+- Never use an unbounded %s to display a fixed-size, non-NUL-terminated
+  field. Use an explicit precision or copy into a safely terminated buffer.
+- Validate signed lengths on both sides: reject negative values as well
+  as values above the maximum.
+- Do not pass signed values directly to APIs that take size_t.
+- Keep data, integrity metadata, and function pointers separate; avoid
+  placing security-sensitive control fields adjacent to user-editable
+  buffers.
+- A checksum or integrity comparison is not useful if an attacker can
+  overwrite the callback while preserving or reproducing the checked
+  value.
+
+BINARY OFFSETS USED
+-------------------
+
+    Protocol callback initializer: 0x1da0
+    Normal command callback:        0x1dd6
+    Hidden flag-reading routine:    0x1e3a
+    Command structure size:         0x28
+    Command integrity offset:       0x18
+    Command callback offset:        0x20
+    Required magic:                 0x9c4e17b3a5d2680f
+
+The offsets above are relative to the PIE image base. Add the runtime
+PIE base to obtain absolute addresses.

@@ -1,0 +1,80 @@
+LAYERS OF THE ONION — CTF SOLVING METHODOLOGY
+
+Category: Cryptography / Encoding Objective: Decode the supplied string
+through three encoding layers to recover the flag.
+
+1.  IDENTIFY THE OUTER LAYER
+
+The challenge provides a long string containing only hexadecimal
+characters (0–9 and a–f). Hint 1 confirms that the outer layer is
+hexadecimal.
+
+Decode the hexadecimal string into bytes. The resulting bytes are
+readable ASCII text:
+
+    SlFaVzJNRE9QTVlERU1UQkhGUkdLTkJXSEEzVEVNQlZHVlREQVpCV0dZWVRPWVJTR0VZR0tNM0JNRTREUTdJPQ==
+
+This output looks like Base64 because it uses the Base64 character set
+and ends with padding characters (=).
+
+2.  DECODE THE BASE64 LAYER
+
+Decode the Base64 string. The result is:
+
+    JQZW2MDOPMYDEMTBHFRGKNBWHA3TEMBVGVTDAZBWGYYTOYRSGEYGKM3BME4DQ7I=
+
+This is not the flag yet. It uses the Base32 alphabet (A–Z and 2–7) and
+includes Base32 padding (=).
+
+3.  DECODE THE BASE32 LAYER
+
+Decode the Base32 string. The final plaintext is:
+
+    L3m0n{022a9be46872055f0d6617b210e3aa88}
+
+This matches the required L3m0n flag format.
+
+4.  REPRODUCE THE SOLUTION WITH PYTHON
+
+Use the following Python script:
+
+    import base64
+
+    encoded_hex = (
+        "536c4661567a4a4e5245395154566c4552553155516b6847556b644c546b4a"
+        "585345457a56455"
+        "64e516c5a48566c5245515670435630645a5756525057564a545230565a5230"
+        "744e4d304a4e52"
+        "5452455554644a50513d3d"
+    )
+
+    # Layer 1: hexadecimal to bytes / ASCII
+    base64_text = bytes.fromhex(encoded_hex).decode("ascii")
+    print("After hex:", base64_text)
+
+    # Layer 2: Base64
+    base32_text = base64.b64decode(base64_text).decode("ascii")
+    print("After Base64:", base32_text)
+
+    # Layer 3: Base32
+    flag = base64.b32decode(base32_text).decode("ascii")
+    print("Flag:", flag)
+
+FINAL FLAG
+
+    L3m0n{022a9be46872055f0d6617b210e3aa88}
+
+TOOLS AND TECHNIQUES - Hexadecimal decoding: converts pairs of
+hexadecimal digits into bytes. - Base64 decoding: converts the first
+decoded text layer into another encoded string. - Base32 decoding:
+converts the second decoded text layer into the final plaintext. -
+Python base64 module: performs Base64 and Base32 decoding.
+
+CONCLUSION
+
+The challenge contains three nested encoding layers. The original
+hexadecimal string was first decoded into ASCII, revealing a Base64
+string. Decoding that Base64 string produced a Base32 string. Finally,
+Base32 decoding revealed the flag. The hints about the hexadecimal outer
+layer and the three total layers helped identify the correct decoding
+sequence.

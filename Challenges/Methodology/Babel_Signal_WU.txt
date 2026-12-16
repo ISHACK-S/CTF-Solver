@@ -1,0 +1,220 @@
+Babel Signal — CTF Write-up
+
+Category: Cryptography Difficulty: Hard Challenge: L3m0nCTF — Babel
+Signal
+
+1.  Challenge Overview
+
+We are provided with a ZIP archive containing two files:
+
+-   intercepts.json — 26 intercepted RSA-encrypted transmissions.
+-   README.txt — explains the encryption format and provides information
+    about the payload structure.
+
+The objective is to recover a particular plaintext message from the
+intercepted traffic.
+
+The README specifies that every plaintext is exactly 64 bytes:
+
+[random preamble][message text][8-byte checksum]
+
+The final 8 bytes are the first 8 bytes of SHA-256 calculated over the
+message text alone.
+
+It also mentions that operators are supposed to generate a fresh random
+preamble for every recipient, but some operators fail to follow this
+rule.
+
+This is the vulnerability that makes the challenge solvable.
+
+2.  Initial Analysis
+
+Inspecting intercepts.json reveals that the transmissions use different
+RSA public keys.
+
+The public exponent is either:
+
+-   e = 3
+-   e = 65537
+
+Since RSA with a small public exponent can be vulnerable when the same
+plaintext is encrypted for multiple recipients without proper padding,
+we investigate the transmissions using exponent 3.
+
+The important observation is that three stations received the exact same
+64-byte plaintext.
+
+These stations are:
+
+-   RAVENNA
+-   TARTARUS
+-   YGGDRASIL
+
+All three use the public exponent e = 3.
+
+3.  Exploitation — Håstad’s Broadcast Attack
+
+RSA encryption is represented by:
+
+C_i = M^e mod N_i
+
+For our three stations:
+
+C_1 = M^3 mod N_1 C_2 = M^3 mod N_2 C_3 = M^3 mod N_3
+
+Because the same plaintext was encrypted using three different RSA
+moduli with the same exponent, we can apply Håstad’s Broadcast Attack.
+
+First, use the Chinese Remainder Theorem (CRT) to reconstruct the
+original integer:
+
+X = M^3
+
+The CRT reconstruction is:
+
+X = sum(C_i * N_i’ * inverse(N_i’, N_i)) mod N
+
+Where:
+
+N = N_1 * N_2 * N_3 N_i’ = N / N_i
+
+The reconstructed value is then subjected to an integer cube root:
+
+M = cube_root(X)
+
+Since the 64-byte plaintext is approximately 512 bits and the product of
+three 1024-bit moduli is approximately 3072 bits, the original cube fits
+within the CRT modulus.
+
+Therefore, the integer cube root recovers the original plaintext without
+requiring any private RSA keys.
+
+4.  Plaintext Recovery and Verification
+
+After recovering the integer, convert it into exactly 64 bytes.
+
+The resulting plaintext contains:
+
+-   17 bytes of random preamble.
+-   39 bytes of message text.
+-   8 bytes of SHA-256 checksum.
+
+The recovered message text is:
+
+L3m0n{e9455970b1e06da58fceb3f293d20598}
+
+To verify the result, calculate SHA-256 over the 39-byte message text
+and compare its first eight bytes with the final eight bytes of the
+recovered payload.
+
+Both match:
+
+1ba6b84db475f709
+
+This confirms the recovered plaintext.
+
+5.  Python Solver
+
+The following script automates the attack by testing combinations of
+three exponent-3 transmissions, reconstructing their plaintext using
+CRT, and validating the checksum.
+
+import json import math import itertools import hashlib
+
+with open(“intercepts.json”, “r”) as f: data = json.load(f)
+
+Keep transmissions using RSA exponent 3
+
+records = [ r for r in data[“intercepts”] if r[“e”] == 3]
+
+def integer_cube_root(n): low = 0 high = 1 << ((n.bit_length() + 2) //
+3 + 1)
+
+    while low + 1 < high:
+        mid = (low + high) // 2
+
+        if mid ** 3 <= n:
+            low = mid
+        else:
+            high = mid
+
+    return low
+
+def recover(group): values = [ (int(r[“n”], 16), int(r[“c”], 16)) for r
+in group ]
+
+    N = math.prod(n for n, c in values)
+
+    # Chinese Remainder Theorem
+    X = sum(
+        c * (N // n) *
+        pow(N // n, -1, n)
+        for n, c in values
+    ) % N
+
+    # Recover the integer cube root
+    M = integer_cube_root(X)
+
+    # Ensure the reconstructed value is an exact cube
+    if M ** 3 != X:
+        return None
+
+    # Convert to the original 64-byte payload
+    payload = M.to_bytes(64, "big")
+
+    # Extract the message and checksum
+    checksum = payload[56:]
+
+    # Locate the beginning of the flag
+    start = payload.find(b"L3m0n{", 0, 56)
+
+    if start == -1:
+        return None
+
+    message = payload[start:56]
+
+    # Verify the SHA-256 checksum
+    expected = hashlib.sha256(message).digest()[:8]
+
+    if expected != checksum:
+        return None
+
+    return message.decode()
+
+Test every combination of three transmissions
+
+for group in itertools.combinations(records, 3): result = recover(group)
+
+    if result:
+        print("Stations:",
+              [r["station"] for r in group])
+
+        print("Recovered flag:", result)
+        break
+
+6.  Final Flag
+
+Recovered and checksum-verified:
+
+L3m0n{e9455970b1e06da58fceb3f293d20598}
+
+7.  Conclusion
+
+The challenge demonstrates how textbook RSA encryption with a small
+public exponent can be compromised when identical plaintexts are
+encrypted for multiple recipients without randomized padding.
+
+The operators’ failure to generate fresh random preambles resulted in
+identical plaintexts being encrypted using three different RSA public
+keys.
+
+By applying Håstad’s Broadcast Attack with the Chinese Remainder
+Theorem, we recovered the original plaintext without factoring any RSA
+modulus or obtaining private keys.
+
+The SHA-256 checksum provided an additional integrity check that
+confirmed the recovered flag.
+
+Note: This write-up is based on the analysis and flag stated in the
+preceding response. The challenge archive itself was not independently
+re-verified in this file-generation step.

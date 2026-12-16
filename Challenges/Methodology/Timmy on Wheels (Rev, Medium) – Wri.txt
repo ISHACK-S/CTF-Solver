@@ -1,0 +1,71 @@
+Timmy on Wheels (Rev, Medium) – Write-up
+
+Flag: L3m0n{gr4v1ty_1s_ju5t_4_sugg3st10n}
+
+1. Recon
+
+The archive is a Unity 2D game built with IL2CPP: Sad_wheels.exe, GameAssembly.dll and Sad_wheels_Data/il2cpp_data/Metadata/global-metadata.dat. There is no managed DLL to decompile, so I went through the metadata and the native binary.
+
+Searching the metadata strings turned up the game's own types in Assembly-CSharp: BikeController, CameraFollow, FlagZone, GameInput, RiderHead and SpringMath. FlagZone has get_A, get_B, get_Salt, _ramp, _suspension and _flag, and its static constructor builds three byte arrays. That points to a flag that is stored encrypted and decoded from scene values.
+
+2. Mapping methods to code
+
+Common IL2CPP dumpers don't support this metadata version (107), and I couldn't fetch one in the sandbox, so I parsed it by hand.
+
+The header is a list of (offset, size, count) triplets. In this version the method table uses 30-byte records and the field-default table uses 8-byte records.
+In GameAssembly.dll I found the Assembly-CSharp.dll string, then the pointer to it in the code-gen module, which gave the method-pointer table of 37 entries. The RID in each method token indexes that table.
+Metadata-usage slots for string literals decode as literalIndex = encoded_index / 2.
+3. The logic
+
+FlagZone.OnTriggerEnter2D (checks run in this order):
+
+If the bike is crashed, _flag becomes the plain string s0_cl0s3_but_n0t_qu1t3_th3r3.
+Otherwise, if slip > 1.0, the 20-byte array is used.
+Otherwise, if Physics2D.gravity.y > -9.8, the 31-byte array is used.
+Otherwise the 28-byte array is used.
+
+The chosen array goes through SpringMath.Settle(arr, A, B, Salt). OnGUI then prints you made the leap followed by the decoded text.
+
+SpringMath.Settle is an xorshift32 stream cipher:
+
+s     = A*0x466F45D ^ B*0x127409F
+state = s ^ Salt                  # 0x9E3779B9 if s == Salt
+for each byte:
+    state ^= state << 13; state ^= state >> 17; state ^= state << 5   # 32-bit
+    out[i] = (state & 0xFF) ^ data[i]
+
+A, B and Salt come from the ramp and suspension objects. Edit those and the seed changes, so the output becomes garbage.
+
+BikeController.FixedUpdate contains the anti-cheat:
+
+It resets Physics2D.gravity to (0, -9.81) and sets rigidbody gravity scales to 1 on every physics step.
+If the bike isn't crashed and rb.velocity.y > 13, it sets slip = 1.7. slip is only ever raised here, so it flags a boosted, high-velocity launch.
+4. Static solve
+
+The cipher only depends on one 32-bit seed, so there is no need to recover A, B and Salt. The three arrays are 28, 20 and 31 bytes, taken from the field default data in the metadata. I brute-forced all 2³² seeds, requiring every output byte to be printable ASCII:
+
+c
+static uint32_t step(uint32_t x){ x^=x<<13; x^=x>>17; x^=x<<5; return x; }
+for (uint64_t s = 0; s <= 0xffffffff; s++) {
+    uint32_t st = s; int ok = 1;
+    for (int i = 0; i < len && ok; i++) {
+        st = step(st);
+        uint8_t c = (st & 0xff) ^ arr[i];
+        ok = (c >= 0x20 && c <= 0x7e);
+    }
+    if (ok) /* print candidate */;
+}
+
+Seed 0x6bf56b50 is the only one that decodes all three arrays into meaningful text:
+
+Array	Condition	Plaintext
+28 bytes	not crashed, slip ≤ 1.0, gravity.y ≤ -9.8	gr4v1ty_1s_ju5t_4_sugg3st10n
+20 bytes	not crashed, slip > 1.0	th4t_w4s_0n3_b1g_h0p
+31 bytes	not crashed, slip ≤ 1.0, gravity.y > -9.8	n1c3_try_but_gr4v1ty_n3v3r_l13s
+5. Which one is the flag
+
+Reading the code, the 28-byte array is reached when Timmy arrives without crashing, with no boosted launch, and with gravity at or stronger than normal. The other two are traps. The 20-byte one catches players who get there by making the bike launch hard enough to set slip. The 31-byte one catches players who weaken gravity. The first answer I gave you was wrong because I assumed the "big hop" path was the legitimate one, when it is actually the trap for boosted launches. I can't say from static analysis alone what the exact intended in-game route was.
+
+Takeaways
+The three-way branch is what makes the challenge more than a decrypt: the cipher is trivial, but the flag depends on reading which game state selects which array.
+The anti-tamper design is that gravity gets reset every step, slip records boosted launches, and the seed depends on scene geometry.

@@ -1,0 +1,105 @@
+GADGET’S CRACKME — CTF SOLVING METHODOLOGY
+
+Category: Reverse Engineering / Static Binary Analysis Target:
+gadgets_crackme.exe (Windows PE32+ x86-64)
+
+OBJECTIVE Determine the key-code requested by Gadget’s Workshop. The
+challenge states that the key-code is the flag.
+
+1.  IDENTIFY THE EXECUTABLE
+
+Run:
+
+    file gadgets_crackme.exe
+
+The file is identified as a 64-bit Windows PE executable. Since this is
+a reverse-engineering challenge, inspect it statically rather than
+running an unknown executable.
+
+2.  EXTRACT READABLE STRINGS
+
+Run:
+
+    strings -a -t d gadgets_crackme.exe
+
+This reveals the program’s prompts and messages, including:
+
+    [Gadget's Workshop] Insert the key-code:
+    *click* The lock opens. That key-code is the flag!
+    *BZZT* Wrong key-code.
+
+The actual key-code does not appear in plaintext. However, the binary
+contains an unusual encoded-looking string at file offset 10784:
+
+    I6h5k~dg7161gg<d03c0d27`3<20`17ff6641fx
+
+3.  INSPECT THE VALIDATION FUNCTION
+
+Disassemble the executable:
+
+    objdump -d -Mintel gadgets_crackme.exe
+
+The input-validation function is located at virtual address 0x140001760.
+
+The disassembly shows these important operations:
+
+-   The supplied input length is checked against 0x27 (39 decimal).
+-   The program reads one byte from the user’s input.
+-   It reads the corresponding byte from the encoded string stored at
+    virtual address 0x140004020.
+-   The encoded byte is XORed with 0x05.
+-   The result is compared with the input byte.
+-   This comparison repeats for all 39 characters.
+
+The essential logic is equivalent to:
+
+    for (i = 0; i < 39; i++) {
+        if (input[i] != (encoded[i] ^ 0x05)) {
+            return false;
+        }
+    }
+
+Therefore, the key-code can be recovered by XORing every byte of the
+encoded string with 0x05.
+
+4.  DECODE THE STRING
+
+A short Python script performs the decoding:
+
+    encoded = b"I6h5k~dg7161gg<d03c0d27`3<20`17ff6641fx"
+    decoded = bytes(byte ^ 0x05 for byte in encoded)
+    print(decoded.decode())
+
+Output:
+
+    L3m0n{ab2434bb9a56f5a72e6975e42cc3314c}
+
+5.  VERIFY THE RESULT
+
+The decoded value is 39 characters long, matching the length check in
+the validation function.
+
+The program compares every input character against the decoded value. If
+all characters match, it prints:
+
+    *click* The lock opens. That key-code is the flag!
+
+FINAL FLAG
+
+    L3m0n{ab2434bb9a56f5a72e6975e42cc3314c}
+
+TOOLS AND TECHNIQUES - file: identifies the executable format. -
+strings: extracts readable strings and displays their file offsets. -
+objdump: disassembles the executable for static analysis. - Python:
+reverses the byte-wise XOR encoding. - XOR: recovers the original bytes
+using the same key (0x05).
+
+CONCLUSION
+
+The key-code was not stored directly as readable plaintext. Static
+analysis revealed an encoded string and the validation function that
+processes it. The function checks that the input is exactly 39
+characters and compares each character against the corresponding encoded
+byte XORed with 0x05. Reversing this operation with a short Python
+script recovered the exact key-code. No brute force or password guessing
+was required.

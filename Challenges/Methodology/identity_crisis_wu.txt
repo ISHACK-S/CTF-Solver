@@ -1,0 +1,81 @@
+IDENTITY CRISIS — CTF SOLVING METHODOLOGY
+
+Category: File Forensics / File Signature Analysis Target:
+identity_crisis.dat
+
+OBJECTIVE Identify the real file format, repair its corrupted header,
+open the file, and read the flag displayed in the image.
+
+1.  INSPECT THE FILE SIGNATURE
+
+Use the file command:
+
+    file identity_crisis.dat
+
+If the file is not recognized, inspect its first bytes with a hex dump:
+
+    xxd -l 32 identity_crisis.dat
+
+The beginning of the supplied file is:
+
+    00 00 00 00 0D 0A 1A 0A 00 00 00 0D 49 48 44 52 ...
+
+2.  IDENTIFY THE FORMAT
+
+The bytes after the first four bytes match the PNG structure:
+
+    0D 0A 1A 0A 00 00 00 0D 49 48 44 52
+
+A PNG file should begin with this 8-byte signature:
+
+    89 50 4E 47 0D 0A 1A 0A
+
+The challenge’s second hint also confirms that the first four bytes
+should be:
+
+    89 50 4E 47
+
+Therefore, the file is a PNG image whose first four signature bytes have
+been overwritten with zeroes.
+
+3.  REPAIR THE HEADER
+
+Replace the first four bytes with the correct PNG signature bytes:
+
+    89 50 4E 47
+
+A Python script can repair the file:
+
+    from pathlib import Path
+
+    data = bytearray(Path("identity_crisis.dat").read_bytes())
+    data[:4] = bytes.fromhex("89 50 4E 47")
+    Path("identity_crisis_repaired.png").write_bytes(data)
+
+4.  OPEN THE REPAIRED IMAGE
+
+Open identity_crisis_repaired.png using an image viewer.
+
+The image displays the message:
+
+    I remember who I am now! Thank you!
+
+The flag is written directly on the image.
+
+FINAL FLAG
+
+    L3m0n{f11018bdfd3753a668238892d9fe236a}
+
+TOOLS AND TECHNIQUES - xxd: displays the file’s bytes in hexadecimal. -
+PNG file signature: identifies the file format. - Python: repairs the
+corrupted header bytes. - Image viewer: opens the repaired PNG and
+reveals the flag.
+
+CONCLUSION
+
+The .dat extension did not represent the file’s actual format.
+Inspecting its hexadecimal signature showed that it was a PNG image with
+a corrupted first four bytes. Replacing those bytes with the standard
+PNG signature (89 50 4E 47) repaired the header. The repaired image
+opened successfully and displayed the flag. No brute force or password
+guessing was required.

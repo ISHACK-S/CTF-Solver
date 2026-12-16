@@ -1,0 +1,49 @@
+SNAKE CHARMER — CTF SOLVING METHODOLOGY
+
+Category: Reverse Engineering / Python
+Source: snake_charmer.py
+
+OBJECTIVE
+Recover the password that makes charm(password) return True. The password is the flag.
+
+1. INSPECT THE SCRIPT
+The script contains a list of integers named SECRET and applies three transformations to the input:
+
+    step1 = password[::-1]
+    step2 = [ord(c) + 3 for c in step1]
+    step3 = [n ^ 0x21 for n in step2]
+
+It accepts the password only when step3 == SECRET.
+
+2. REVERSE THE OPERATIONS IN REVERSE ORDER
+
+First undo XOR. XOR with the same number twice restores the original value:
+
+    undo3 = [n ^ 0x21 for n in SECRET]
+
+Next undo the addition of 3:
+
+    undo2 = [n - 3 for n in undo3]
+
+Finally convert the values to characters and reverse the string:
+
+    flag = ''.join(chr(n) for n in undo2)[::-1]
+
+3. COMPLETE SOLVER
+
+    from snake_charmer import SECRET, charm
+
+    undo3 = [n ^ 0x21 for n in SECRET]
+    undo2 = [n - 3 for n in undo3]
+    flag = ''.join(chr(n) for n in undo2)[::-1]
+    print(flag)
+    print('Verified:', charm(flag))
+
+4. RESULT
+
+    L3m0n{2242060639c0e971ff0ffe2ad1917ff5}
+
+The recovered password was verified by applying the forward transformations to it and confirming that the resulting list equals SECRET.
+
+CONCLUSION
+The password was hidden through three reversible operations: string reversal, ASCII addition, and XOR. Undoing them in reverse order recovers the flag without guessing or brute force.

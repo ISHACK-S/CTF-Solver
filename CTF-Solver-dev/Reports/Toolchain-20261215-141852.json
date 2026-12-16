@@ -1,0 +1,600 @@
+{
+  "schema_version": 1,
+  "generated_unix": 1797324532,
+  "platform": "Windows-11-10.0.26300-SP0",
+  "python": "3.14.0 (tags/v3.14.0:ebf955d, Oct  7 2025, 10:15:03) [MSC v.1944 64 bit (AMD64)]",
+  "windows_supervisor": {
+    "platform": "windows",
+    "job_objects": true,
+    "hard_timeout": true,
+    "process_tree_termination": true,
+    "memory_limit": true,
+    "process_count_limit": true,
+    "network_isolation": false,
+    "filesystem_sandbox": false
+  },
+  "python_modules": {
+    "z3-solver": false
+  },
+  "tools": {
+    "nmap": {
+      "registered": true,
+      "executable_discovered": true,
+      "executable": "C:\\Program Files (x86)\\Nmap\\nmap.EXE",
+      "supported_on_host": true,
+      "reason": "",
+      "registered_operations": [
+        "nmap.scan",
+        "nmap.version"
+      ],
+      "version_operation": "nmap.version",
+      "version_status": "completed",
+      "version_excerpt": "Nmap version 7.993 ( https://nmap.org )\r\nPlatform: i686-pc-windows-windows\r\nCompiled with: nmap-liblua-5.4.9 openssl-3.5.9 nmap-libssh2-1.11.1_NMAP1 nmap-libz-1.3.2 nmap-libpcre2-10.49 nmap-libdnet-1.18.2 ipv6\r\nCompiled without:\r\nAvailable nsock engines: iocp poll select\r\n",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [
+        "nmap.scan"
+      ],
+      "integrated": true
+    },
+    "radare2": {
+      "registered": true,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Executable not found on PATH",
+      "registered_operations": [
+        "radare2.version"
+      ],
+      "version_operation": null,
+      "version_status": "not_queried",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "ropgadget": {
+      "registered": true,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Executable not found on PATH",
+      "registered_operations": [
+        "ropgadget.version"
+      ],
+      "version_operation": null,
+      "version_status": "not_queried",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "exiftool": {
+      "registered": true,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Executable not found on PATH",
+      "registered_operations": [
+        "exiftool.inspect",
+        "exiftool.version"
+      ],
+      "version_operation": "exiftool.version",
+      "version_status": "unsupported",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "tshark": {
+      "registered": true,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Executable not found on PATH",
+      "registered_operations": [
+        "tshark.version"
+      ],
+      "version_operation": "tshark.version",
+      "version_status": "unsupported",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "z3": {
+      "registered": true,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Executable not found on PATH",
+      "registered_operations": [
+        "z3.version"
+      ],
+      "version_operation": "z3.version",
+      "version_status": "unsupported",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [
+        "crypto.z3.status",
+        "crypto.z3.solve_xor_crib"
+      ],
+      "integrated": true
+    },
+    "jadx": {
+      "registered": true,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Executable not found on PATH",
+      "registered_operations": [
+        "jadx.version"
+      ],
+      "version_operation": "jadx.version",
+      "version_status": "unsupported",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "apktool": {
+      "registered": true,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Executable not found on PATH",
+      "registered_operations": [
+        "apktool.version"
+      ],
+      "version_operation": "apktool.version",
+      "version_status": "unsupported",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "binwalk": {
+      "registered": false,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Executable not found on PATH",
+      "registered_operations": [],
+      "version_operation": null,
+      "version_status": "not_queried",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "foremost": {
+      "registered": false,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Linux-only operation is not enabled in the Windows engine",
+      "registered_operations": [],
+      "version_operation": null,
+      "version_status": "not_queried",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "sage": {
+      "registered": false,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Linux-only operation is not enabled in the Windows engine",
+      "registered_operations": [],
+      "version_operation": null,
+      "version_status": "not_queried",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "strace": {
+      "registered": false,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Linux-only operation is not enabled in the Windows engine",
+      "registered_operations": [],
+      "version_operation": null,
+      "version_status": "not_queried",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "ltrace": {
+      "registered": false,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Linux-only operation is not enabled in the Windows engine",
+      "registered_operations": [],
+      "version_operation": null,
+      "version_status": "not_queried",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "gobuster": {
+      "registered": false,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Executable not found on PATH",
+      "registered_operations": [],
+      "version_operation": null,
+      "version_status": "not_queried",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "dirb": {
+      "registered": false,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Linux-only operation is not enabled in the Windows engine",
+      "registered_operations": [],
+      "version_operation": null,
+      "version_status": "not_queried",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "nikto": {
+      "registered": false,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Executable not found on PATH",
+      "registered_operations": [],
+      "version_operation": null,
+      "version_status": "not_queried",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "sqlmap": {
+      "registered": false,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Executable not found on PATH",
+      "registered_operations": [],
+      "version_operation": null,
+      "version_status": "not_queried",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "metasploit": {
+      "registered": false,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Executable not found on PATH",
+      "registered_operations": [],
+      "version_operation": null,
+      "version_status": "not_queried",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "hydra": {
+      "registered": false,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Executable not found on PATH",
+      "registered_operations": [],
+      "version_operation": null,
+      "version_status": "not_queried",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "john": {
+      "registered": false,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Executable not found on PATH",
+      "registered_operations": [],
+      "version_operation": null,
+      "version_status": "not_queried",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "wpscan": {
+      "registered": false,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Executable not found on PATH",
+      "registered_operations": [],
+      "version_operation": null,
+      "version_status": "not_queried",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "enum4linux": {
+      "registered": false,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Linux-only operation is not enabled in the Windows engine",
+      "registered_operations": [],
+      "version_operation": null,
+      "version_status": "not_queried",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "checksec": {
+      "registered": false,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Executable not found on PATH",
+      "registered_operations": [],
+      "version_operation": null,
+      "version_status": "not_queried",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "objdump": {
+      "registered": true,
+      "executable_discovered": true,
+      "executable": "C:\\msys64\\mingw64\\bin\\objdump.EXE",
+      "supported_on_host": true,
+      "reason": "",
+      "registered_operations": [
+        "objdump.version",
+        "objdump.disassemble"
+      ],
+      "version_operation": "objdump.version",
+      "version_status": "completed",
+      "version_excerpt": "GNU objdump (GNU Binutils) 2.45\r\nCopyright (C) 2025 Free Software Foundation, Inc.\r\nThis program is free software; you may redistribute it under the terms of\r\nthe GNU General Public License version 3 or (at your option) any later version.\r\nThis program has absolutely no warranty.\r\n",
+      "functional_test_status": "passed",
+      "functional_test": "objdump.disassemble",
+      "specialist_integrations": [
+        "reverse_engineering.disassemble"
+      ],
+      "integrated": true
+    },
+    "readelf": {
+      "registered": true,
+      "executable_discovered": true,
+      "executable": "C:\\msys64\\mingw64\\bin\\readelf.EXE",
+      "supported_on_host": true,
+      "reason": "",
+      "registered_operations": [
+        "readelf.inspect",
+        "readelf.version"
+      ],
+      "version_operation": "readelf.version",
+      "version_status": "completed",
+      "version_excerpt": "GNU readelf (GNU Binutils) 2.45\r\nCopyright (C) 2025 Free Software Foundation, Inc.\r\nThis program is free software; you may redistribute it under the terms of\r\nthe GNU General Public License version 3 or (at your option) any later version.\r\nThis program has absolutely no warranty.\r\n",
+      "functional_test_status": "passed",
+      "functional_test": "readelf.inspect",
+      "specialist_integrations": [
+        "reverse_engineering.native_tools"
+      ],
+      "integrated": true
+    },
+    "strings": {
+      "registered": true,
+      "executable_discovered": true,
+      "executable": "C:\\msys64\\mingw64\\bin\\strings.EXE",
+      "supported_on_host": true,
+      "reason": "",
+      "registered_operations": [
+        "strings.extract",
+        "strings.version"
+      ],
+      "version_operation": "strings.version",
+      "version_status": "completed",
+      "version_excerpt": "GNU strings (GNU Binutils) 2.45\r\nCopyright (C) 2025 Free Software Foundation, Inc.\r\nThis program is free software; you may redistribute it under the terms of\r\nthe GNU General Public License version 3 or (at your option) any later version.\r\nThis program has absolutely no warranty.\r\n",
+      "functional_test_status": "passed",
+      "functional_test": "strings.extract",
+      "specialist_integrations": [
+        "reverse_engineering.file",
+        "reverse_engineering.native_tools"
+      ],
+      "integrated": true
+    },
+    "7zip": {
+      "registered": true,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Executable not found on PATH",
+      "registered_operations": [
+        "7zip.version",
+        "7zip.list"
+      ],
+      "version_operation": "7zip.version",
+      "version_status": "unsupported",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "ghidra": {
+      "registered": true,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Executable not found on PATH",
+      "registered_operations": [
+        "ghidra.version"
+      ],
+      "version_operation": "ghidra.version",
+      "version_status": "unsupported",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "hashcat": {
+      "registered": false,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Executable not found on PATH",
+      "registered_operations": [],
+      "version_operation": null,
+      "version_status": "not_queried",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "rsactftool": {
+      "registered": false,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Executable not found on PATH",
+      "registered_operations": [],
+      "version_operation": null,
+      "version_status": "not_queried",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "openssl": {
+      "registered": true,
+      "executable_discovered": true,
+      "executable": "C:\\msys64\\mingw64\\bin\\openssl.EXE",
+      "supported_on_host": true,
+      "reason": "",
+      "registered_operations": [
+        "openssl.version"
+      ],
+      "version_operation": "openssl.version",
+      "version_status": "completed",
+      "version_excerpt": "OpenSSL 3.5.2 5 Aug 2025 (Library: OpenSSL 3.5.2 5 Aug 2025)\r\n",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "volatility3": {
+      "registered": false,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Executable not found on PATH",
+      "registered_operations": [],
+      "version_operation": null,
+      "version_status": "not_queried",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "steghide": {
+      "registered": false,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Linux-only operation is not enabled in the Windows engine",
+      "registered_operations": [],
+      "version_operation": null,
+      "version_status": "not_queried",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "tesseract": {
+      "registered": false,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Executable not found on PATH",
+      "registered_operations": [],
+      "version_operation": null,
+      "version_status": "not_queried",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    },
+    "yara": {
+      "registered": true,
+      "executable_discovered": false,
+      "executable": null,
+      "supported_on_host": false,
+      "reason": "Executable not found on PATH",
+      "registered_operations": [
+        "yara.version"
+      ],
+      "version_operation": "yara.version",
+      "version_status": "unsupported",
+      "version_excerpt": "",
+      "functional_test_status": "not_tested",
+      "functional_test": null,
+      "specialist_integrations": [],
+      "integrated": false
+    }
+  },
+  "notes": [
+    "Executable discovery does not imply that a capability is functional.",
+    "Functional smoke tests ran only for GNU objdump, readelf and strings when discovered.",
+    "All executable probes in this report used the Phase 14 supervisor.",
+    "No network scans or challenge programs were run."
+  ]
+}

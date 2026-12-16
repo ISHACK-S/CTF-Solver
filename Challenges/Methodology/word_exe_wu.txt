@@ -1,0 +1,211 @@
+WORD.EXE — FORENSICS CTF WRITE-UP
+
+Challenge: WORD.EXE Category: Forensics Files: - forsaken_pc.pcapng -
+server_recording.pcapng
+
+OBJECTIVE Recover the secret hidden in the player’s USB peripheral
+activity. The challenge provides two packet captures: 1.
+server_recording.pcapng — the official server-side reference recording.
+2. forsaken_pc.pcapng — the capture from the player’s PC.
+
+The important clue is: “The player may have deleted the evidence, but
+the peripherals have a story of their own.” This points to USB traffic,
+particularly Human Interface Device (HID) keyboard reports.
+
+SUMMARY OF THE SOLUTION The two captures contain matching USB keyboard
+report sequences. Most reports are identical, but 25 keyboard keycode
+bytes differ. For each differing byte, subtract the reference
+recording’s byte from the player’s PC byte, modulo 256. The resulting
+bytes decode directly to the flag:
+
+    L3m0n{jus7_g4mesens3_br0}
+
+1.  INSPECT THE CAPTURES
+
+Open both PCAPNG files in Wireshark. The captures contain: - USBPcap
+traffic (link type 249) - Ethernet traffic
+
+The USBPcap interface is the one to inspect. Filter for USB interrupt
+transfers and identify the HID keyboard device.
+
+The keyboard appears as USB device address 3, using interrupt IN
+endpoint 0x81. Its reports are 8 bytes long, matching the standard
+boot-keyboard HID report layout: - Byte 0: modifier keys - Byte 1:
+reserved - Bytes 2–7: keycode slots
+
+The mouse is a separate USB device and is not needed for this solution.
+
+2.  EXTRACT THE KEYBOARD REPORTS
+
+For both files, extract the completed interrupt-IN reports for: - USB
+device address: 3 - Endpoint address: 0x81 - USB transfer function:
+interrupt (function 9) - Report length: 8 bytes
+
+The supplied captures each contain 1,216 such keyboard reports. The
+sequences align in capture order.
+
+3.  COMPARE THE REFERENCE AND PLAYER CAPTURES
+
+Compare each 8-byte keyboard report in forsaken_pc.pcapng with the
+report at the same position in server_recording.pcapng.
+
+Ignore differences in the modifier byte (byte 0) and reserved byte (byte
+1). Compare the six keycode slots (bytes 2–7).
+
+There are exactly 25 differing keycode bytes. For each one, calculate:
+
+    decoded_byte = (player_byte - reference_byte) mod 256
+
+In Python, modulo 256 can be implemented with:
+
+    (player_byte - reference_byte) & 0xff
+
+This is a differential decoding step: the server-side recording provides
+the baseline, and the player’s altered HID keycodes encode the hidden
+message as byte differences.
+
+4.  REPRODUCE THE ANALYSIS
+
+The following Python script parses the USBPcap interface from each
+PCAPNG file, extracts the keyboard reports, compares them, and decodes
+the differences. It uses only Python’s standard library.
+
+Save it as solve_word_exe.py in the same directory as the two captures:
+
+import struct
+
+def read_pcapng(path):
+    data = open(path, "rb").read()
+    offset = 0
+    endian = "<"
+    interfaces = []
+    packets = []
+
+    while offset + 12 <= len(data):
+        raw_type = data[offset:offset + 4]
+
+        if raw_type == b"\x0a\x0d\x0d\x0a":
+            bom = data[offset + 8:offset + 12]
+            endian = "<" if bom == b"\x4d\x3c\x2b\x1a" else ">"
+            block_type = 0x0A0D0D0A
+            block_len = struct.unpack_from(endian + "I", data, offset + 4)[0]
+        else:
+            block_type = struct.unpack(endian + "I", raw_type)[0]
+            block_len = struct.unpack_from(endian + "I", data, offset + 4)[0]
+
+        if block_len < 12 or offset + block_len > len(data):
+            break
+
+        block = data[offset:offset + block_len]
+
+        # Interface Description Block
+        if block_type == 1:
+            linktype = struct.unpack_from(endian + "H", block, 8)[0]
+            interfaces.append(linktype)
+
+        # Enhanced Packet Block
+        elif block_type == 6:
+            interface_id, ts_hi, ts_lo, caplen, origlen = (
+                struct.unpack_from(endian + "IIIII", block, 8)
+            )
+            packet = block[28:28 + caplen]
+            packets.append((interface_id, packet))
+
+        offset += block_len
+
+    return interfaces, packets
+
+def keyboard_reports(path):
+    interfaces, packets = read_pcapng(path)
+    reports = []
+
+    for interface_id, packet in packets:
+        # Interface 0 is USBPcap (link type 249).
+        if interface_id >= len(interfaces) or interfaces[interface_id] != 249:
+            continue
+
+        if len(packet) < 28:
+            continue
+
+        header_len = struct.unpack_from("<H", packet, 0)[0]
+        function = struct.unpack_from("<H", packet, 14)[0]
+        info = packet[16]
+        device = struct.unpack_from("<H", packet, 19)[0]
+        endpoint = packet[21]
+        payload = packet[header_len:]
+
+        # Completed interrupt-IN report from keyboard device 3.
+        if (
+            function == 9
+            and info == 1
+            and device == 3
+            and endpoint == 0x81
+            and len(payload) >= 8
+        ):
+            reports.append(payload[:8])
+
+    return reports
+
+player = keyboard_reports("forsaken_pc.pcapng")
+reference = keyboard_reports("server_recording.pcapng")
+
+print("Player reports:", len(player))
+print("Reference reports:", len(reference))
+
+if len(player) != len(reference):
+    raise ValueError("The report sequences do not have matching lengths.")
+
+decoded = bytearray()
+
+for player_report, reference_report in zip(player, reference):
+    for position in range(2, 8):
+        p = player_report[position]
+        r = reference_report[position]
+
+        if p != r:
+            decoded.append((p - r) & 0xff)
+
+print("Differing keycode bytes:", len(decoded))
+print("Decoded message:", decoded.decode("ascii"))
+Run:
+
+    python solve_word_exe.py
+
+Expected output:
+
+    Player reports: 1216
+    Reference reports: 1216
+    Differing keycode bytes: 25
+    Decoded message: L3m0n{jus7_g4mesens3_br0}
+
+5.  UNDERSTAND WHY THE DECODING WORKS
+
+The player’s keyboard reports contain altered keycodes compared with the
+official reference recording. The reference capture acts as a baseline.
+
+For every differing keycode: - Read the keycode byte from the player’s
+capture. - Read the corresponding keycode byte from the reference
+capture. - Subtract the reference value from the player’s value. - Keep
+the result as an unsigned byte (modulo 256).
+
+The resulting 25 ASCII bytes spell the flag. The HID keycodes themselves
+are not meant to be typed as ordinary text; it is the difference between
+the two captures that carries the message.
+
+6.  FINAL FLAG
+
+    L3m0n{jus7_g4mesens3_br0}
+
+CONCLUSION
+
+WORD.EXE is a USB forensics challenge using differential analysis of HID
+keyboard traffic. The player-side capture contains modified keyboard
+keycodes, while the official server-side capture provides the reference
+sequence. Extracting the 8-byte keyboard reports from USB device 3 on
+endpoint 0x81, comparing the keycode slots, and subtracting the
+reference bytes from the player bytes reveals the 25-character flag.
+
+The key lesson is to inspect peripheral traffic in packet captures, not
+just ordinary network protocols. When a challenge provides a reference
+capture and a suspect capture, compare the corresponding events and look
+for systematic differences.

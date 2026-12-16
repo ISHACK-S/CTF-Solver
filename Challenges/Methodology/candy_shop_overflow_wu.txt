@@ -1,0 +1,149 @@
+CANDY SHOP OVERFLOW — CTF SOLVING METHODOLOGY
+
+Category: Binary Exploitation / Integer Overflow Source file:
+candy_shop.c
+
+OBJECTIVE Exploit the 32-bit signed integer multiplication used to
+calculate an item’s total price. Cause the total to wrap to a negative
+value, increase the wallet balance, and then purchase The Golden Flag
+Bar.
+
+1.  INSPECT THE SOURCE CODE
+
+The menu defines these prices:
+
+    {"Lollipop", 10}
+    {"Gummy Bears", 25}
+    {"Jawbreaker", 50}
+    {"The Golden Flag Bar", 1000000}
+
+The wallet starts with:
+
+    long long wallet = 100;
+
+The quantity is parsed and stored as an int:
+
+    int qty = (int)strtol(line, NULL, 10);
+
+The total is also calculated as an int:
+
+    int total = menu[choice - 1].price * qty;
+
+This is the vulnerable operation: multiplying two int values can
+overflow the range of a 32-bit signed integer.
+
+2.  UNDERSTAND THE INTEGER LIMIT
+
+A signed 32-bit integer has a maximum value of:
+
+    2,147,483,647
+
+The challenge hint asks for a lollipop quantity that makes 10 * qty just
+larger than this maximum, while the quantity itself still fits in an
+int.
+
+We need the smallest integer qty satisfying:
+
+    10 * qty > 2,147,483,647
+
+Therefore:
+
+    qty = 214,748,365
+
+Check:
+
+    214,748,365 <= 2,147,483,647
+    10 * 214,748,365 = 2,147,483,650
+
+The quantity fits in a signed int, but the mathematical product exceeds
+the signed 32-bit maximum.
+
+3.  TRIGGER THE INTEGER OVERFLOW
+
+On the challenge’s intended 32-bit wraparound behavior, the product is
+interpreted as a signed 32-bit value:
+
+    2,147,483,650 - 4,294,967,296
+    = -2,147,483,646
+
+The program therefore displays a negative total.
+
+The wallet check is:
+
+    if (total > wallet) {
+        puts("Not enough coins!");
+        continue;
+    }
+
+Since the negative total is not greater than the wallet, the purchase is
+accepted.
+
+The wallet update is:
+
+    wallet -= total;
+
+Subtracting a negative total increases the wallet:
+
+    wallet = 100 - (-2,147,483,646)
+    wallet = 2,147,483,746
+
+4.  EXECUTE THE EXPLOIT IN THE CHALLENGE
+
+First purchase:
+
+    Item number: 1
+    Quantity: 214748365
+
+This selects Lollipop and triggers the integer overflow.
+
+The expected wrapped total is:
+
+    Total: -2147483646 coins
+
+The wallet should then increase to:
+
+    Wallet: 2147483746 coins
+
+5.  BUY THE GOLDEN FLAG BAR
+
+Once the wallet has increased, select the fourth menu item:
+
+    Item number: 4
+    Quantity: 1
+
+The Golden Flag Bar costs 1,000,000 coins, which is now affordable.
+
+The program accepts the purchase and calls:
+
+    print_flag();
+
+6.  RETRIEVE THE FLAG
+
+The print_flag() function reads the flag from a file named flag.txt and
+prints it.
+
+The actual flag is not included in the supplied candy_shop.c source. It
+must be obtained from the successful challenge execution.
+
+TOOLS AND TECHNIQUES - C source-code inspection. - Integer range
+analysis. - Signed 32-bit integer overflow. - Understanding of integer
+conversion and arithmetic. - Exploiting a negative wrapped total to
+increase a wallet balance.
+
+CONCLUSION
+
+The vulnerability is in the 32-bit int multiplication used to calculate
+the purchase total. Buying 214,748,365 lollipops at 10 coins each
+produces a mathematical result of 2,147,483,650, just above the signed
+32-bit maximum. Under the challenge’s intended wraparound behavior, this
+becomes -2,147,483,646. The negative total passes the wallet check, and
+subtracting it increases the 64-bit wallet to 2,147,483,746. The player
+can then buy The Golden Flag Bar for 1,000,000 coins, triggering the
+flag-printing function.
+
+NOTE In standard C, signed integer overflow is undefined behavior. This
+challenge relies on the target compiler/runtime behaving with the
+expected two’s-complement wraparound. The exploit quantity and sequence
+above are derived from the supplied source and challenge hints.
+
+Final Flag : L3m0n{ce9a10a23c2e29a7a001d321d177f668}

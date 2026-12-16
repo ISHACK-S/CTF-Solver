@@ -1,0 +1,416 @@
+"""Loopback-only JSON service for the Windows-native execution engine."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import hmac
+import base64
+import threading
+from pathlib import Path
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.parse import urlparse
+
+from .registry import discover_engine
+from .sessions import SessionStore
+from .intake import inspect_challenge_archive, IntakeError
+from .credentials import load_or_create_token
+from .analysis.models import ChallengeContext
+from .analysis.registry import run_analysis, ANALYSIS_OPERATION_POLICIES
+import uuid
+
+
+MAX_REQUEST_BYTES = int(os.environ.get("CTF_MAX_REQUEST_BYTES", 48 * 1024 * 1024))
+
+
+def _load_or_create_token() -> str:
+    state_root = os.environ.get("LOCALAPPDATA", os.path.join(os.path.expanduser("~"), "AppData", "Local"))
+    token_path = os.path.join(state_root, "CTF-Solver", "service.token")
+    return load_or_create_token(token_path)
+
+
+def _operation_policy(operation: Any) -> dict[str, Any]:
+    return {key: getattr(operation, key) for key in (
+        "name", "tool", "timeout_seconds", "classification", "input_parameter",
+        "argument_policy", "memory_limit_bytes", "process_limit", "output_limit_bytes",
+        "output_file_limit", "output_disk_limit_bytes", "workspace_required",
+        "network_requirement", "requires_network_isolation", "requires_filesystem_sandbox",
+        "hard_limits_required", "enabled",
+    )}
+
+
+class ExecutionRequestHandler(BaseHTTPRequestHandler):
+    engine = discover_engine()
+    sessions = SessionStore()
+    token = _load_or_create_token()
+    active_investigations: dict[tuple[str, str], threading.Event] = {}
+    investigation_lock = threading.RLock()
+    server_version = "CTFSolver/1"
+
+    def do_GET(self) -> None:
+        if urlparse(self.path).path != "/health" and not self._authorized():
+            self._write_json(401, {"success": False, "status": "unauthorized", "error": "Bearer token required"})
+            return
+        if urlparse(self.path).path == "/health":
+            self._write_json(200, {"status": "healthy", "platform": "windows-native"})
+            return
+        if urlparse(self.path).path == "/api/capabilities":
+            self._write_json(200, {
+                "capabilities": [vars(capability) for capability in self.engine.capabilities.values()],
+                "external_operations": [_operation_policy(operation) for operation in self.engine.operations.values()],
+                "analysis_operations": ANALYSIS_OPERATION_POLICIES,
+                "future_untrusted_operations": [{"name": "challenge.checker.execute", "classification": "untrusted",
+                    "enabled": False, "requires_filesystem_sandbox": True, "requires_network_isolation": True,
+                    "reason": "No approved untrusted-code isolation environment is available"}],
+                "supervisor": self.engine.supervisor.capabilities,
+            })
+            return
+        if urlparse(self.path).path == "/api/tools/nmap":
+            self._write_json(200, self.engine.run("nmap.scan", self._read_json()))
+            return
+        if urlparse(self.path).path == "/api/forensics/exiftool":
+            body = self._body_or_error()
+            if body is None: return
+            try:
+                workspace = self.sessions.workspace_for(str(body.get("session_id", "")), "local")
+            except KeyError:
+                self._write_json(404, {"success": False, "status": "missing_session", "error": "Session not found or expired"})
+                return
+            self._write_json(200, self.engine.run("exiftool.inspect", body, workspace_root=workspace))
+            return
+        path = urlparse(self.path).path
+        if path == "/api/sessions":
+            self._write_json(200, {"success": True, "sessions": self.sessions.list_for_owner("local")})
+            return
+        if path.startswith("/api/sessions/") and path.endswith("/artifacts"):
+            session_id = path.split("/")[3]
+            result = self._session_call(lambda: self.sessions.list_artifacts(session_id, "local"))
+            if result is not None:
+                self._write_json(200, {"success": True, "artifacts": result})
+            return
+        if path.startswith("/api/sessions/"):
+            session_id = path.split("/")[3]
+            record = self.sessions.get(session_id, "local")
+            if record:
+                suffix = path.split("/")[-1]
+                if suffix == "context":
+                    self._write_json(200, {"success": True, "session_id": session_id, "challenge_context": record["context"].get("challenge")})
+                else:
+                    self._write_json(200, {"success": True, "session_id": session_id, "created_at": record["created"], "challenge_context": record["context"].get("challenge")})
+            else:
+                self._write_json(404, {"success": False, "status": "missing_session", "error": "Session not found or expired"})
+            return
+        self._write_json(404, {"error": "Not found"})
+
+    def do_POST(self) -> None:
+        if not self._authorized():
+            self._write_json(401, {"success": False, "status": "unauthorized", "error": "Bearer token required"})
+            return
+        path = urlparse(self.path).path
+        if path == "/api/investigations/cancel":
+            body = self._body_or_error()
+            if body is None: return
+            session_id = str(body.get("session_id", ""))
+            try:
+                investigation_id = str(uuid.UUID(str(body.get("investigation_id", ""))))
+            except ValueError:
+                self._write_json(400, {"success": False, "status": "invalid_arguments", "error": "investigation_id must be a UUID"})
+                return
+            if not self.sessions.get(session_id, "local"):
+                self._write_json(404, {"success": False, "status": "missing_session", "error": "Session not found or expired"})
+                return
+            with self.investigation_lock:
+                cancellation = self.active_investigations.get((session_id, investigation_id))
+                if cancellation is None:
+                    self._write_json(200, {"success": False, "status": "not_running", "investigation_id": investigation_id})
+                else:
+                    cancellation.set()
+                    self._write_json(200, {"success": True, "status": "cancellation_requested", "investigation_id": investigation_id})
+            return
+        if path == "/api/sessions":
+            body = self._body_or_error()
+            if body is None:
+                return
+            try:
+                session = self.sessions.create("local")
+                self._write_json(201, {"success": True, **session})
+            except ValueError as error:
+                self._write_json(400, {"success": False, "status": "invalid_arguments", "error": str(error)})
+            return
+        if path == "/api/artifacts/upload":
+            body = self._body_or_error()
+            if body is None:
+                return
+            try:
+                result = self.sessions.save(str(body.get("session_id", "")), "local", str(body.get("filename", "")), body.get("content", ""))
+                self._write_json(201, {"success": True, **result})
+            except Exception as error:
+                self._session_error(error)
+            return
+        if path == "/api/artifacts/download":
+            body = self._body_or_error()
+            if body is None:
+                return
+            try:
+                self._write_json(200, {"success": True, **self.sessions.load(str(body.get("session_id", "")), "local", str(body.get("filename", "")))})
+            except Exception as error:
+                self._session_error(error)
+            return
+        if path == "/api/artifacts/delete":
+            body = self._body_or_error()
+            if body is None:
+                return
+            try:
+                deleted = self.sessions.delete_artifact(str(body.get("session_id", "")), "local", str(body.get("filename", "")))
+                self._write_json(200 if deleted else 404, {"success": deleted, "status": "deleted" if deleted else "missing_artifact"})
+            except Exception as error:
+                self._session_error(error)
+            return
+        if path == "/api/challenges/intake":
+            body = self._body_or_error()
+            if body is None:
+                return
+            try:
+                saved = self.sessions.save(str(body.get("session_id", "")), "local", str(body.get("filename", "challenge.zip")), body.get("content", ""))
+                workspace = self.sessions.workspace_for(str(body.get("session_id", "")), "local")
+                archive_path = workspace / saved["filename"]
+                report = inspect_challenge_archive(archive_path, workspace / (Path(str(saved["filename"])).stem + "_extracted"))
+                report_name = Path(str(saved["filename"])).stem + "_recon.json"
+                self.sessions.save(str(body.get("session_id", "")), "local", report_name, base64.b64encode(json.dumps(report, indent=2).encode()).decode())
+                challenge = ChallengeContext(
+                    challenge_id=str(uuid.uuid4()),
+                    original_files=[saved["filename"]],
+                    extracted_files=[str(item["path"]) for item in report["files"]],
+                    file_hashes={str(item["path"]): str(item["sha256"]) for item in report["files"]},
+                    reconnaissance=report,
+                    selected_engines=list(report["classification"]),
+                )
+                self.sessions.update_context(str(body.get("session_id", "")), "local", "challenge", challenge.to_dict())
+                self._write_json(200, {"success": True, "status": "analyzed", "report_artifact": report_name, "report": report})
+            except Exception as error:
+                self._session_error(error)
+            return
+        if path == "/api/analysis/run":
+            body = self._body_or_error()
+            if body is None:
+                return
+            session_id = str(body.get("session_id", ""))
+            operation = body.get("operation")
+            parameters = body.get("parameters", {})
+            if not isinstance(operation, str) or not isinstance(parameters, dict):
+                self._write_json(400, {"success": False, "status": "invalid_arguments", "findings": [], "error": "operation and parameters object are required"})
+                return
+            investigation_event = None
+            if operation == "analysis.investigate":
+                # This value is supplied by the service, never trusted from the caller.
+                try:
+                    investigation_id = str(uuid.UUID(str(parameters.get("investigation_id") or uuid.uuid4())))
+                except ValueError:
+                    self._write_json(400, {"success": False, "status": "invalid_arguments", "error": "investigation_id must be a UUID"})
+                    return
+                investigation_event = threading.Event()
+                parameters = {**parameters, "investigation_id": investigation_id,
+                              "_storage_quota_bytes": self.sessions.quota_bytes,
+                              "_cancellation_event": investigation_event}
+            try:
+                workspace = self.sessions.workspace_for(session_id, "local")
+            except KeyError:
+                self._write_json(404, {"success": False, "status": "missing_session", "findings": [], "error": "Session not found or expired"})
+                return
+            if investigation_event:
+                with self.investigation_lock:
+                    self.active_investigations[(session_id, investigation_id)] = investigation_event
+            try:
+                result = run_analysis(operation, parameters, workspace)
+            finally:
+                if investigation_event:
+                    with self.investigation_lock:
+                        self.active_investigations.pop((session_id, investigation_id), None)
+            record = self.sessions.get(session_id, "local")
+            if record and record["context"].get("challenge"):
+                context = record["context"]["challenge"]
+                challenge_id = str(context.get("challenge_id", ""))
+                for finding in result.get("findings", []):
+                    if not finding.get("challenge_id"):
+                        finding["challenge_id"] = challenge_id
+                engine_name = operation.split(".", 1)[0]
+                if operation == "analysis.orchestrate":
+                    context["selected_engines"] = list(dict.fromkeys(context.get("selected_engines", []) + result.get("classification", [])))
+                    context["engine_status"] = {**context.get("engine_status", {}), **{k: v.get("status", "unknown") for k, v in result.get("engine_results", {}).items()}}
+                    context.setdefault("hypotheses", []).extend(result.get("hypotheses", []))
+                    context.setdefault("rejected_approaches", []).extend(result.get("rejected_approaches", []))
+                    context.setdefault("handoffs", []).extend(result.get("handoffs", []))
+                elif operation == "analysis.investigate":
+                    investigation_summary = {key: result.get(key) for key in (
+                        "investigation_id", "status", "classification", "operations_performed", "operation_states",
+                        "hypothesis_updates", "cross_engine_handoffs", "candidate_flags",
+                        "stopping_reason", "report_reference", "verification_status", "checker_lifecycle",
+                    )}
+                    context.setdefault("investigations", []).append(investigation_summary)
+                    context["investigations"] = context["investigations"][-20:]
+                    context["selected_engines"] = list(dict.fromkeys(context.get("selected_engines", []) + result.get("classification", [])))
+                    context["hypotheses"] = result.get("hypothesis_updates", context.get("hypotheses", []))
+                    context.setdefault("evidence", []).extend({key: finding.get(key) for key in (
+                        "operation_id", "evidence_source", "artifact_sha256", "timestamp", "confidence",
+                        "analysis_method", "related_hypotheses",
+                    )} for finding in result.get("findings", []))
+                    context["evidence"] = context["evidence"][-5000:]
+                else:
+                    context["selected_engines"] = list(dict.fromkeys(context.get("selected_engines", []) + [engine_name]))
+                history = {"operation": operation, "status": result.get("status")}
+                context.setdefault("tool_execution_history", []).append(history)
+                context.setdefault("analysis_history", []).append(history)
+                for finding in result.get("findings", []):
+                    if not finding.get("challenge_id"):
+                        finding["challenge_id"] = challenge_id
+                    if not finding.get("engine"):
+                        finding["engine"] = engine_name if operation != "analysis.orchestrate" else ""
+                context.setdefault("findings", []).extend(result.get("findings", []))
+                context.setdefault("candidate_flags", []).extend(result.get("candidate_flags", []))
+                self.sessions.update_context(session_id, "local", "challenge", context)
+            self._write_json(200, result)
+            return
+        if path == "/api/sessions/delete":
+            body = self._body_or_error()
+            if body is None:
+                return
+            deleted = self.sessions.delete(str(body.get("session_id", "")), "local")
+            self._write_json(200 if deleted else 404, {"success": deleted, "status": "deleted" if deleted else "missing_session"})
+            return
+        if path == "/api/sessions/context":
+            body = self._body_or_error()
+            if body is None:
+                return
+            try:
+                updated = self.sessions.update_context(str(body.get("session_id", "")), "local", str(body.get("key", "")), body.get("value"))
+                self._write_json(200 if updated else 404, {"success": updated, "status": "updated" if updated else "missing_session"})
+            except ValueError as error:
+                self._write_json(400, {"success": False, "status": "invalid_arguments", "error": str(error)})
+            return
+        if path == "/api/sessions/create":
+            self._write_json(405, {"success": False, "status": "invalid_arguments", "error": "Use POST to create a session"})
+            return
+        if path != "/api/operations/run":
+            self._write_json(404, {"error": "Not found"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > MAX_REQUEST_BYTES:
+                self._write_json(413, {"error": "Request body is empty or exceeds the size limit"})
+                return
+            body: Any = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict) or not isinstance(body.get("parameters", {}), dict):
+                self._write_json(400, {"error": "Expected operation and parameters object"})
+                return
+            operation = body.get("operation")
+            if not isinstance(operation, str):
+                self._write_json(400, {"error": "operation must be a string"})
+                return
+            spec = self.engine.operations.get(operation)
+            if spec is None:
+                self._write_json(200, self.engine.run(operation, body.get("parameters", {})))
+                return
+            workspace = None
+            if spec.input_parameter:
+                session_id = body.get("session_id")
+                if not isinstance(session_id, str) or not session_id:
+                    self._write_json(400, {"success": False, "status": "workspace_required", "error": "File analysis operations require an authenticated session_id"})
+                    return
+                try:
+                    workspace = self.sessions.workspace_for(session_id, "local")
+                except KeyError:
+                    self._write_json(404, {"success": False, "status": "missing_session", "error": "Session not found or expired"})
+                    return
+            result = self.engine.run(operation, body.get("parameters", {}), workspace_root=workspace)
+            self._write_json(200, result)
+        except (ValueError, json.JSONDecodeError):
+            self._write_json(400, {"error": "Invalid JSON request"})
+
+    def _read_json(self) -> dict[str, Any]:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0 or length > MAX_REQUEST_BYTES:
+            raise ValueError("request body exceeds limit")
+        body = json.loads(self.rfile.read(length))
+        if not isinstance(body, dict):
+            raise ValueError("expected JSON object")
+        return body
+
+    def _authorized(self) -> bool:
+        scheme, _, supplied = self.headers.get("Authorization", "").partition(" ")
+        return scheme.lower() == "bearer" and bool(supplied) and hmac.compare_digest(supplied, self.token)
+
+    def _body_or_error(self) -> dict[str, Any] | None:
+        try:
+            return self._read_json()
+        except (ValueError, json.JSONDecodeError):
+            self._write_json(400, {"success": False, "status": "invalid_arguments", "error": "Invalid JSON object or request size"})
+            return None
+
+    def _session_call(self, callback: Any) -> Any:
+        try:
+            return callback()
+        except KeyError:
+            self._write_json(404, {"success": False, "status": "missing_session", "error": "Session not found or expired"})
+            return None
+        except FileNotFoundError:
+            self._write_json(404, {"success": False, "status": "missing_artifact", "error": "Artifact not found"})
+            return None
+
+    def _session_error(self, error: Exception) -> None:
+        if isinstance(error, OverflowError):
+            self._write_json(413, {"success": False, "status": "upload_too_large", "error": str(error)})
+        elif isinstance(error, ValueError):
+            status = 413 if "quota" in str(error) else 400
+            self._write_json(status, {"success": False, "status": "quota_exceeded" if status == 413 else "invalid_arguments", "error": str(error)})
+        elif isinstance(error, KeyError):
+            self._write_json(404, {"success": False, "status": "missing_session", "error": "Session not found or expired"})
+        elif isinstance(error, FileNotFoundError):
+            self._write_json(404, {"success": False, "status": "missing_artifact", "error": "Artifact not found"})
+        else:
+            self._write_json(500, {"success": False, "status": "internal_error", "error": "Artifact operation failed"})
+
+    def _write_json(self, status: int, value: dict[str, object]) -> None:
+        encoded = json.dumps(value).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(encoded)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(encoded)
+
+    def log_message(self, _format: str, *_args: object) -> None:
+        return
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run the Windows-native CTF execution service")
+    parser.add_argument("--host", default="127.0.0.1", help="Loopback interface to bind")
+    parser.add_argument("--port", type=int, default=int(os.environ.get("API_PORT", "5000")))
+    args = parser.parse_args()
+    if args.host not in {"127.0.0.1", "::1", "localhost"}:
+        parser.error("The execution service may only bind to a loopback address")
+    server = ThreadingHTTPServer((args.host, args.port), ExecutionRequestHandler)
+    server.daemon_threads = True
+    cleanup_stop = threading.Event()
+
+    def cleanup_loop() -> None:
+        while not cleanup_stop.wait(300):
+            ExecutionRequestHandler.sessions.cleanup_expired()
+
+    cleanup_thread = threading.Thread(target=cleanup_loop, name="ctf-session-cleanup", daemon=True)
+    cleanup_thread.start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        cleanup_stop.set()
+        server.shutdown()
+        server.server_close()
+        cleanup_thread.join(timeout=2)
+
+
+if __name__ == "__main__":
+    main()

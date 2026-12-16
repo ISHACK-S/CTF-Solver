@@ -1,0 +1,113 @@
+MAGIC NUMBER — CTF SOLVING METHODOLOGY
+
+Category: Binary Exploitation / Stack-Based Buffer Overflow Source file:
+magic.c
+
+OBJECTIVE Overflow the 32-byte spell buffer so that the adjacent secret
+variable contains the required value, 0x6e306d33. When the value
+matches, the program calls print_flag().
+
+1.  INSPECT THE SOURCE CODE
+
+The program defines this structure:
+
+    struct {
+        char spell[32];
+        unsigned int secret;
+    } book;
+
+The spell field can hold 32 bytes. The secret field is an unsigned
+integer placed immediately after it in the structure.
+
+The program initializes the secret to zero:
+
+    book.secret = 0;
+
+2.  IDENTIFY THE VULNERABILITY
+
+The program reads input using:
+
+    gets(book.spell);
+
+The gets() function does not check the length of the input. If more than
+32 bytes are entered, the extra bytes can overflow the spell buffer and
+overwrite adjacent memory, including book.secret.
+
+This is a stack-based buffer overflow.
+
+3.  FIND THE REQUIRED VALUE
+
+The program checks whether the secret equals:
+
+    0x6e306d33
+
+To overwrite the variable correctly, the four bytes must be supplied in
+little-endian order.
+
+Split the hexadecimal value into bytes:
+
+    6e 30 6d 33
+
+Reverse the byte order for little-endian storage:
+
+    33 6d 30 6e
+
+These bytes correspond to the ASCII characters:
+
+    3m0n
+
+4.  CALCULATE THE PAYLOAD
+
+The structure places secret immediately after the 32-byte spell array.
+
+Therefore, the payload consists of: - 32 padding bytes to fill spell. -
+4 bytes to overwrite secret.
+
+The visualizer accepts hexadecimal escape sequences in the form \xNN.
+The exact payload is:
+
+    AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\\x33\\x6d\\x30\\x6e
+
+5.  RUN THE PAYLOAD IN THE STACK VISUALIZER
+
+Enter the payload into the Magic Number challenge’s stack visualizer and
+select RUN PROGRAM.
+
+The expected secret value after the overwrite is:
+
+    SECRET = 0x6e306d33
+
+This satisfies the condition in the source:
+
+    if (book.secret == 0x6e306d33)
+
+The program then prints the success message and calls:
+
+    print_flag();
+
+6.  FLAG RETRIEVAL
+
+The source code shows that print_flag() opens a file named flag.txt and
+prints its contents:
+
+    FILE *f = fopen("flag.txt", "r");
+
+The actual flag is not embedded in the supplied magic.c source. It must
+be obtained from the successful challenge execution or the provided
+flag.txt environment.
+
+TOOLS AND TECHNIQUES - C source-code inspection. - Stack layout
+analysis. - Stack-based buffer overflow. - Little-endian byte
+ordering. - Hexadecimal-to-ASCII conversion. - Payload construction
+using \xNN escapes.
+
+CONCLUSION
+
+The vulnerability is caused by the use of gets() to read input into a
+fixed-size 32-byte buffer without bounds checking. Since the secret
+variable is located immediately after that buffer, an input of 32
+padding bytes followed by the four correctly ordered bytes can overwrite
+the secret. The required integer 0x6e306d33 is represented in
+little-endian byte order as 33 6d 30 6e, or the ASCII characters 3m0n.
+Supplying this payload makes the program’s comparison succeed and
+triggers the flag-printing function.

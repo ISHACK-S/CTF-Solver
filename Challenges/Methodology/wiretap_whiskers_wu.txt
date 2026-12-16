@@ -1,0 +1,102 @@
+WIRETAP WHISKERS — CTF SOLVING METHODOLOGY
+
+Category: Network Forensics File: wiretap.pcap
+
+OBJECTIVE Inspect Detective Whiskers’ network recording and recover the
+password used to log in to toon-tv.lab. The challenge states that the
+password is the flag and that the login was performed without
+encryption.
+
+1.  IDENTIFY THE CAPTURE FILE
+
+Run:
+
+    file wiretap.pcap
+
+The file is identified as a PCAP network packet capture. It can be
+inspected using Wireshark or command-line tools such as tshark.
+
+2.  OPEN THE CAPTURE IN WIRESHARK
+
+Open wiretap.pcap in Wireshark.
+
+The challenge mentions an unencrypted login. This suggests looking for
+application-layer traffic such as HTTP, where requests and form data may
+be visible in plaintext.
+
+Use this display filter:
+
+    http
+
+This narrows the packet list to HTTP traffic.
+
+3.  FIND THE LOGIN REQUEST
+
+Inspect the HTTP requests and locate the request sent to:
+
+    Host: toon-tv.lab
+
+The capture contains a request:
+
+    POST /login HTTP/1.1
+    Host: toon-tv.lab
+    Content-Type: application/x-www-form-urlencoded
+
+The POST request body contains the submitted login details.
+
+4.  EXTRACT THE PASSWORD
+
+The form data in the request body is:
+
+    username=detective_whiskers&password=L3m0n{1708b56cb516b2c88abafc4d9b3b37e5}
+
+Because the connection uses unencrypted HTTP, the username and password
+are transmitted in readable plaintext.
+
+The password value is the flag.
+
+5.  VERIFY THE LOGIN
+
+The server responds with:
+
+    HTTP/1.1 200 OK
+
+And the response body includes:
+
+    Welcome back, Detective Whiskers!
+
+This successful response supports that the captured credentials were
+accepted.
+
+ALTERNATIVE COMMAND-LINE METHOD
+
+With tshark installed, extract HTTP requests using:
+
+    tshark -r wiretap.pcap -Y "http.request" -T fields -e http.request.method -e http.host -e http.request.uri
+
+To inspect packet details and request bodies, use:
+
+    tshark -r wiretap.pcap -Y "http" -V
+
+You can also search printable strings in the capture:
+
+    strings -a wiretap.pcap | grep -i "password"
+
+FINAL FLAG
+
+    L3m0n{1708b56cb516b2c88abafc4d9b3b37e5}
+
+TOOLS AND TECHNIQUES - Wireshark: opens and analyzes packet captures. -
+tshark: command-line packet analysis. - HTTP display filter: isolates
+HTTP traffic. - HTTP POST inspection: reveals submitted form data. -
+Network forensics: reconstructs information from captured network
+traffic.
+
+CONCLUSION
+
+The PCAP contained an HTTP login request to toon-tv.lab. Since the
+credentials were transmitted over unencrypted HTTP, the POST request
+body exposed the username and password in plaintext. Inspecting the
+request revealed the password, and the server’s successful login
+response confirmed that the credentials were accepted. No password
+guessing or brute force was necessary.

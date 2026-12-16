@@ -1,0 +1,99 @@
+PRESSURE COOKER — CTF WRITE-UP
+Category: Miscellaneous / Forensics
+Flag format: L3m0n{...}
+
+FLAG
+L3m0n{53bdc987084ccf0ec7747fc9edee1b12}
+
+1. INITIAL INSPECTION
+
+The provided pressure-cooker.zip is itself a ZIP container. Listing its contents shows:
+
+- pressure-cooker/chall.md
+- pressure-cooker/pressure.zip
+
+The challenge description warns about compounding archive expansion and explicitly says not to blindly extract everything. So, rather than extracting the directory tree to disk, inspect the ZIP entries and process nested archives in memory.
+
+2. IDENTIFYING THE ARCHIVE CHAIN
+
+The file pressure.zip contains many ordinary-looking files and directories: backups, cache, diagnostics, logs, and other staging artifacts. Most entries are decoys or supporting data. At each stage, one file is another ZIP archive, but its name and directory vary. Examples of naming styles encountered include trace_dump_*.zip, telemetry_batch_*.zip, backup_fragment_*.zip, and data_stage_*.zip.
+
+The important observation is that the next stage can be located by checking the entries for files whose names end in .zip. Follow that nested archive instead of extracting every file.
+
+3. FOLLOWING THE CHAIN SAFELY
+
+Python's zipfile module can read a ZIP directly from bytes. io.BytesIO lets us open the nested ZIP without writing its contents to disk. Repeating this process follows the chain while avoiding uncontrolled recursive extraction.
+
+The supplied archive contains 100 archive levels in the chain, counting pressure.zip as the first level. The final archive contains final/flag.txt.
+
+4. PYTHON SOLVER (WINDOWS)
+
+Save the following as solve.py in the same folder as pressure-cooker.zip. Run it with:
+
+    py solve.py
+
+Solver:
+
+    import io
+    import re
+    import zipfile
+
+    OUTER_ZIP = "pressure-cooker.zip"
+    MAX_DEPTH = 200
+
+    def find_zip_entries(zf):
+        return [
+            info for info in zf.infolist()
+            if not info.is_dir() and info.filename.lower().endswith(".zip")
+        ]
+
+    with zipfile.ZipFile(OUTER_ZIP, "r") as outer:
+        candidates = find_zip_entries(outer)
+        if len(candidates) != 1:
+            raise RuntimeError(
+                f"Expected one starting ZIP, found {len(candidates)}"
+            )
+        current_data = outer.read(candidates[0])
+
+    for depth in range(1, MAX_DEPTH + 1):
+        with zipfile.ZipFile(io.BytesIO(current_data), "r") as current:
+            # Check every entry for the final flag file.
+            for info in current.infolist():
+                if info.is_dir():
+                    continue
+                if info.filename.replace("\\", "/").lower() == "final/flag.txt":
+                    content = current.read(info).decode("utf-8", errors="replace")
+                    match = re.search(r"L3m0n\{[^}]+\}", content)
+                    if match:
+                        print(f"Archive depth: {depth}")
+                        print(f"Flag: {match.group(0)}")
+                        raise SystemExit(0)
+
+            nested = find_zip_entries(current)
+            if not nested:
+                raise RuntimeError(f"No nested ZIP found at depth {depth}")
+            if len(nested) != 1:
+                names = [item.filename for item in nested]
+                raise RuntimeError(
+                    f"Ambiguous chain at depth {depth}: {names}"
+                )
+
+            current_data = current.read(nested[0])
+
+    raise RuntimeError("Maximum archive depth reached without finding the flag")
+
+5. RESULT
+
+The final archive contains final/flag.txt. Reading that file reveals:
+
+    L3m0n{53bdc987084ccf0ec7747fc9edee1b12}
+
+6. TAKEAWAYS
+
+- List archive contents before extracting them.
+- Do not recursively extract an unknown archive tree without limits.
+- ZIP files can be processed in memory using zipfile and io.BytesIO.
+- Track archive depth and stop if the chain becomes ambiguous or exceeds a reasonable limit.
+- Search for the target artifact at each stage, rather than assuming the final file has a predictable location until it is found.
+
+END OF WRITE-UP

@@ -1,0 +1,93 @@
+Crooked Crown: Write-Up
+
+CTF: L3m0n, Chapter 4 | Category: Crypto | Difficulty: Hard | Author: Oinnn
+Flag: L3m0n{06c7963f81c3c1fdd8be524c0aa3d0cb}
+
+1. Challenge summary
+
+We get a 2048-bit RSA public key (n, e) and one ciphertext c. The story says the key was "a plain RSA vault" with a "small adjustment to let the key turn faster". Nothing about it shows from the outside, and the modulus is the right size.
+
+In RSA terms, "turn faster" means a faster decryption, m = c^d mod n. The cheapest way to get that is to make d small. The hint "the crown was cut crooked" points at the key generation being skewed.
+
+2. Recon
+n bit length: 2048
+e bit length: 2048
+
+A sane RSA key uses a tiny public exponent such as 65537, which leaves d large. Here e is as large as n itself. That is the giveaway:
+
+e·d ≡ 1 (mod φ(n)), so e·d = 1 + k·φ(n) for some integer k.
+If d is chosen small, e has to come out huge, close to φ(n) in size.
+So a full-size e is a strong sign that d is small, which suggests Wiener's attack.
+3. The attack: Wiener
+
+Since φ(n) ≈ n, rearranging e·d = 1 + k·φ(n) gives:
+
+e/n ≈ k/d
+
+Wiener (1990) proved that if
+
+d < (1/3) · n^(1/4)      (≈ 510 bits for a 2048-bit n)
+
+then k/d appears among the continued-fraction convergents of e/n. The attack is:
+
+Compute the convergents k_i/d_i of e/n.
+For each one, check that (e·d_i − 1) is divisible by k_i. If it is, set φ_i = (e·d_i − 1)/k_i.
+Since n = pq, we have p + q = n − φ + 1. Solve x² − (p+q)x + n = 0.
+If the discriminant (p+q)² − 4n is a perfect square, the candidate is correct. We have p, q and d.
+4. Solve script
+python
+import re
+from math import isqrt
+
+t = open('output.txt').read()
+n, e, c = [int(re.search(rf'\b{k} = (\d+)', t).group(1)) for k in 'nec']
+
+def cf(a, b):                      # continued fraction expansion
+    while b:
+        q = a // b
+        yield q
+        a, b = b, a - q * b
+
+def convergents(a, b):
+    h0, h1, k0, k1 = 0, 1, 1, 0
+    for q in cf(a, b):
+        h0, h1 = h1, q * h1 + h0
+        k0, k1 = k1, q * k1 + k0
+        yield h1, k1               # (k, d) candidate
+
+for k, d in convergents(e, n):
+    if k == 0 or (e * d - 1) % k:
+        continue
+    phi = (e * d - 1) // k
+    s = n - phi + 1                # p + q
+    D = s * s - 4 * n              # (p - q)^2
+    if D >= 0 and isqrt(D) ** 2 == D:
+        print("d bits:", d.bit_length())
+        m = pow(c, d, n)
+        print(m.to_bytes((m.bit_length() + 7) // 8, 'big'))
+        break
+
+Result: a convergent passes the factor check, giving a 509-bit d. That is just under the Wiener bound of about 510 bits, so the smith's shortcut was right at the edge of what the attack can break.
+
+5. Decrypting the record
+
+pow(c, d, n) gives a structured plaintext:
+
+CTF-VAULT/1.0
+ID: CROOKED-CROWN-012
+NOTE: a crown cut too short still fits the head that shaped it.
+PAYLOAD-B64: TDNtMG57MDZjNzk2M2Y4MWMzYzFmZGQ4YmU1MjRjMGFhM2QwY2J9
+CHECK: 24c10c070552a76f
+END
+
+The NOTE is a hint confirming the intended bug: a key cut too short (small d). Base64-decoding the payload:
+
+$ echo TDNtMG57MDZjNzk2M2Y4MWMzYzFmZGQ4YmU1MjRjMGFhM2QwY2J9 | base64 -d
+L3m0n{06c7963f81c3c1fdd8be524c0aa3d0cb}
+6. Takeaways
+Vulnerability: the private exponent was chosen small for speed, and the public exponent was derived from it. This breaks RSA completely, because n factors without any brute force.
+Detection: e is about the same bit length as n. Always check e's size in "ordinary-looking" RSA challenges.
+Escalation path: if d were somewhat larger than the Wiener bound (up to about n^0.292), the next tool would be Boneh–Durfee, a lattice attack using Coppersmith's method.
+Fix: use a small fixed e (65537) and a full-size random d. If decryption speed matters, use CRT-based decryption instead of shrinking d.
+
+I can also put this in a file (Markdown or PDF) if you'd like to keep it.

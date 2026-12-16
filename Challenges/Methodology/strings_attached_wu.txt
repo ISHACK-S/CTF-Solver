@@ -1,0 +1,85 @@
+STRINGS ATTACHED — CTF SOLVING METHODOLOGY
+
+Category: Reverse Engineering / Static Binary Analysis
+
+OBJECTIVE Find the secret password embedded in the supplied ticket booth
+program. The challenge states that the password is the flag and must be
+found without guessing.
+
+FILES PROVIDED - strings_attached.exe: Windows executable for the
+challenge. - strings_attached: Linux build of the same challenge. -
+practice_blob.bin: Practice file for checkpoint 2; it is not the main
+challenge executable.
+
+METHODOLOGY
+
+1.  Identify the file type
+
+Use the file command to identify the executable format:
+
+    file strings_attached.exe
+
+This identifies strings_attached.exe as a 64-bit Windows PE executable.
+
+2.  Extract readable strings
+
+Compiled programs contain machine code, but may also contain readable
+text such as prompts, error messages, and hardcoded values. The strings
+utility extracts sequences of printable characters from a file.
+
+Run:
+
+    strings -a strings_attached.exe
+
+The -a option scans the entire file.
+
+3.  Search for the flag
+
+The challenge displays the expected flag format as L3m0n{…}. Filter the
+extracted strings for that pattern:
+
+    strings -a strings_attached.exe | grep -E 'L3m0n\{.*\}'
+
+The output reveals:
+
+    L3m0n{a659f74d32b844aa086c18b1ecc30a71}
+
+4.  Confirm the result using file offsets
+
+To display the decimal file offset beside each extracted string, use:
+
+    strings -a -t d strings_attached.exe
+
+The relevant output is:
+
+    11344 L3m0n{a659f74d32b844aa086c18b1ecc30a71}
+    11384 === Puppet Theatre Ticket Booth ===
+    11420 Say the secret password:
+    11448 The curtains open! That password is your flag.
+    11496 Wrong password. The puppets are not impressed.
+
+These nearby strings provide context: the program asks for a secret
+password and its success message confirms that the password is the flag.
+
+5.  Why static analysis was sufficient
+
+The executable contained the flag as a readable string. Static analysis
+allowed the file to be inspected without running the program. No
+password guessing or brute-force attempt was necessary.
+
+TOOLS AND TECHNIQUES - file: identifies the file format. - strings:
+extracts readable text from a binary. - grep: filters output for a
+pattern. - Static analysis: examines a program without executing it.
+
+FINAL FLAG
+
+    L3m0n{a659f74d32b844aa086c18b1ecc30a71}
+
+CONCLUSION
+
+The challenge was solved through basic static binary analysis. First,
+the executable format was identified. Next, printable strings were
+extracted from the entire binary and filtered for the expected flag
+format. The flag appeared directly in the executable, and the nearby
+success message confirmed that it was the required password. The program
+did not need to be executed, and the password was not guessed.

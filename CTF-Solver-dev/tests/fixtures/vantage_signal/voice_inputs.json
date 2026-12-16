@@ -1,0 +1,11 @@
+{
+  "alphabet": "abcdefghijklmnopqrstuvwxyz0123456789",
+  "voices": [
+    {"id": 1, "ciphertext": "66 88 65 99 77 65 15", "family": "polybius6x6"},
+    {"id": 2, "ciphertext": "LNEFU", "family": "vigenere36"},
+    {"id": 3, "ciphertext": "18DA77CF6", "family": "atbash36"},
+    {"id": 4, "ciphertext": "1c4e13", "family": "xor_hex"},
+    {"id": 5, "ciphertext": "HBR6OIGIF1CJFNOIB9MC0O2A", "family": "null_every_n"},
+    {"id": 6, "ciphertext": "72S7X", "family": "affine36"}
+  ]
+}
