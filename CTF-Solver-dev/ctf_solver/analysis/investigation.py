@@ -26,6 +26,10 @@ DEFAULT_BUDGETS = {
     "max_generated_artifacts": 4,
     "max_nested_processing_depth": 2,
     "max_evidence_handoff_bytes": 32768,
+    "max_web_seconds": 45,
+    "max_browser_actions": 16,
+    "max_http_requests": 8,
+    "max_response_body_bytes": 262144,
 }
 _BUDGET_BOUNDS = {
     "max_iterations": (1, 128),
@@ -35,6 +39,10 @@ _BUDGET_BOUNDS = {
     "max_generated_artifacts": (1, 32),
     "max_nested_processing_depth": (0, 3),
     "max_evidence_handoff_bytes": (256, 256 * 1024),
+    "max_web_seconds": (1, 120),
+    "max_browser_actions": (1, 64),
+    "max_http_requests": (1, 32),
+    "max_response_body_bytes": (1024, 1024 * 1024),
 }
 _FLAG = re.compile(r"(?i)(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_-]{1,31}\{[!-~]{1,256}\}")
 _ENCODED = re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9+/=_-]{16,2048}(?![A-Za-z0-9])")
@@ -55,7 +63,7 @@ def normalize_budgets(value: object) -> dict[str, int]:
 
 
 def run_investigation(workspace: Path, parameters: dict[str, Any], execute: Any,
-                      available: Any = None) -> dict[str, Any]:
+                      available: Any = None, *, web_runtime: dict[str, Any] | None = None) -> dict[str, Any]:
     """Plan and run only registered static analysis operations.
 
     `execute` is the registry's typed dispatcher; no command strings are accepted.
@@ -68,6 +76,9 @@ def run_investigation(workspace: Path, parameters: dict[str, Any], execute: Any,
         budgets = normalize_budgets(parameters.get("budgets"))
         requested_files = parameters.get("filenames")
         requested_engines = parameters.get("engines")
+        target_url = parameters.get("target_url")
+        if target_url is not None and (not isinstance(target_url, str) or len(target_url) > 2048):
+            raise ValueError("target_url must be a URL string of at most 2048 characters")
         investigation_id = str(uuid.UUID(parameters["investigation_id"])) if parameters.get("investigation_id") else str(uuid.uuid4())
         cancellation_event = parameters.get("_cancellation_event")
         if cancellation_event is not None and not isinstance(cancellation_event, threading.Event):
@@ -93,10 +104,12 @@ def run_investigation(workspace: Path, parameters: dict[str, Any], execute: Any,
         files, depth_skipped = _inventory(root, requested_files, budgets["max_nested_processing_depth"])
     except (OSError, ValueError) as error:
         return _error("invalid_arguments", str(error))
-    if not files:
+    if not files and not target_url:
         return _error("invalid_arguments", "session contains no eligible challenge artifacts")
 
     selected = set(requested_engines or ENGINES)
+    if target_url and "web" not in selected:
+        return _error("invalid_arguments", "target_url investigations require the web engine")
     from .registry import ANALYSIS_OPERATIONS
     allowed_operations = REGISTERED_STEP_OPERATIONS & set(ANALYSIS_OPERATIONS)
     trace: list[dict[str, Any]] = []
@@ -118,7 +131,7 @@ def run_investigation(workspace: Path, parameters: dict[str, Any], execute: Any,
         _propose_hypothesis(hypotheses, action, "Artifact type and available registered analyzer")
 
     stopping_reason = "operation_queue_exhausted"
-    inventory_categories = sorted({category for item in files for category in item["categories"]})
+    inventory_categories = sorted({category for item in files for category in item["categories"]} | ({"web"} if target_url else set()))
     iterations = 0
     while queue and iterations < budgets["max_iterations"]:
         if cancellation_event and cancellation_event.is_set():
@@ -250,16 +263,56 @@ def run_investigation(workspace: Path, parameters: dict[str, Any], execute: Any,
             _propose_hypothesis(hypotheses, handoff, handoff["rationale"])
             queue.insert(0, handoff)
 
+    live_web: dict[str, Any] | None = None
+    live_candidate: dict[str, Any] | None = None
+    if target_url:
+        if web_runtime is None:
+            return _error("scope_blocked", "live Web investigation requires an authorized service runtime")
+        if cancellation_event and cancellation_event.is_set():
+            stopping_reason = "cancelled"
+        elif time.monotonic() - started >= budgets["max_execution_seconds"]:
+            stopping_reason = "execution_time_budget_exhausted"
+        else:
+            from .live_web import investigate_web
+            web_budgets = dict(budgets)
+            web_budgets["max_web_seconds"] = min(budgets["max_web_seconds"],
+                max(1, int(budgets["max_execution_seconds"] - (time.monotonic() - started))))
+            try:
+                live_web = investigate_web(target_url, web_runtime, web_budgets, cancellation_event,
+                    headless=parameters.get("headless", True))
+            except Exception as error:
+                live_web = {"success": False, "status": "analysis_error", "error": type(error).__name__,
+                    "actions": [], "findings": [], "hypotheses": [], "candidate_flags": [],
+                    "verification": {"status": "not_attempted"}}
+            findings = _dedupe_findings(findings + live_web.get("findings", []))
+            for index, action in enumerate(live_web.get("actions", []), 1):
+                trace.append({"iteration": iterations + index, "operation_id": f"{investigation_id}:web:{index}",
+                    "operation": action.get("operation", "web.unknown"), "source_file": action.get("url", target_url),
+                    "timestamp": _now(), "duration_seconds": None, "status": action.get("status", "completed"),
+                    "state": "completed" if action.get("status") not in {"failed", "cancelled"} else action.get("status"),
+                    "success": action.get("status") not in {"failed", "cancelled"}, "finding_count": 0,
+                    "evidence_source": action.get("evidence_source")})
+            for item in live_web.get("hypotheses", []):
+                hypotheses[item.get("hypothesis_id", str(uuid.uuid4()))] = item
+            if live_web.get("candidate_flags"):
+                live_candidate = {**live_web["candidate_flags"][0], "source": "authorized_live_web",
+                    "evidence_source": live_web.get("target")}
+            if live_web.get("status") == "cancelled": stopping_reason = "cancelled"
+            elif live_web.get("status") == "budget_exhausted": stopping_reason = "web_budget_exhausted"
+            elif live_web.get("verification", {}).get("status") == "independently_verified":
+                stopping_reason = "web_candidate_independently_verified"
+
     if stopping_reason == "cancelled":
         pass
     elif queue and iterations >= budgets["max_iterations"]:
         stopping_reason = "iteration_budget_exhausted"
-    elif not queue and iterations == 0:
+    elif not queue and iterations == 0 and not target_url:
         stopping_reason = "no_registered_operations_for_artifacts"
     elif not queue and candidates:
         stopping_reason = "candidate_found_investigation_completed_unverified"
 
     _mark_independent_candidates(candidates, trace)
+    candidate_flags = list(candidates.values()) + ([live_candidate] if live_candidate else [])
     from ..checkers import discover_checkers
     checker_candidates = discover_checkers(root, [item["path"] for item in files])
     report = {
@@ -274,8 +327,9 @@ def run_investigation(workspace: Path, parameters: dict[str, Any], execute: Any,
         "findings": findings,
         "hypothesis_updates": list(hypotheses.values()),
         "cross_engine_handoffs": [item for item in trace if item.get("handoff_from")],
-        "candidate_flags": list(candidates.values()),
-        "verification_status": "unverified",
+        "candidate_flags": candidate_flags,
+        "verification_status": (live_web or {}).get("verification", {}).get("status", "unverified"),
+        "web_investigation": live_web,
         "stopping_reason": stopping_reason,
         "budget": budgets,
         "generated_artifacts": [f"Reports/Investigation-{investigation_id}.json"],

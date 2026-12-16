@@ -14,7 +14,7 @@ from .crypto.hashes import analyze_hash
 from .orchestrator import analyze_challenge
 from .reverse_engineering import analyze_binary
 from .pwn import analyze_pwn
-from .web import analyze_web
+from .web import analyze_web, analyze_web_evidence
 from .misc import analyze_misc
 from .investigation import run_investigation
 
@@ -40,6 +40,7 @@ ANALYSIS_OPERATIONS = {
     "reverse_engineering.disassemble": "Optional bounded objdump static disassembly",
     "pwn.file": "Heuristic source and executable pwn triage; no exploit execution",
     "web.file": "Offline web source, HTML, and JWT payload inspection",
+    "web.evidence": "Bounded browser or HTTP response evidence triage",
     "misc.file": "Miscellaneous signature, Unicode, and binary text inspection",
 }
 ANALYSIS_OPERATION_POLICIES = {
@@ -53,7 +54,7 @@ ANALYSIS_OPERATION_POLICIES = {
         "process_limit": 8 if name in {"reverse_engineering.disassemble", "reverse_engineering.native_tools"} else 0,
         "output_limit_bytes": 256 * 1024 if name in {"reverse_engineering.disassemble", "reverse_engineering.native_tools"} else None,
         "workspace_required": True,
-        "network_requirement": "offline",
+        "network_requirement": "explicitly authorized target scope" if name == "analysis.investigate" else "offline",
         "delegated_classifications": ["internal", "external-tool"] if name in {"analysis.investigate", "forensics.file"} else [],
         "untrusted_code_execution": False,
     }
@@ -64,9 +65,11 @@ UNSUPPORTED_ENGINES = {
 }
 
 
-def run_analysis(operation: str, parameters: dict[str, Any], workspace: Path) -> dict[str, Any]:
+def run_analysis(operation: str, parameters: dict[str, Any], workspace: Path, *, web_runtime: dict[str, Any] | None = None) -> dict[str, Any]:
     if operation == "crypto.text":
         return analyze_crypto(parameters.get("text"), str(parameters.get("source_file", "input")))
+    if operation == "web.evidence":
+        return analyze_web_evidence(parameters.get("text"), str(parameters.get("source_file", "live-response")), parameters.get("jwt_hs256_key"))
     if operation == "crypto.pipeline":
         depth, nodes = parameters.get("max_depth", 4), parameters.get("max_nodes", 96)
         cipher = parameters.get("specific_cipher")
@@ -167,7 +170,7 @@ def run_analysis(operation: str, parameters: dict[str, Any], workspace: Path) ->
                 return _analyze_disassembly(clean_args, workspace, execution_engine,
                     args.get("_remaining_seconds"), args.get("_output_limit_bytes"), args.get("_cancellation_event"))
             return run_analysis(step, clean_args, workspace)
-        return run_investigation(workspace, parameters, execute, available)
+        return run_investigation(workspace, parameters, execute, available, web_runtime=web_runtime)
     if operation in {"reverse_engineering.file", "reverse_engineering.native_tools", "pwn.file", "web.file", "misc.file", "reverse_engineering.disassemble"}:
         filename = parameters.get("filename")
         if not isinstance(filename, str):

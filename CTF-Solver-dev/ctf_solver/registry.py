@@ -15,6 +15,7 @@ def discover_engine(path: str | None = None) -> ExecutionEngine:
     """Build a conservative Windows capability registry from PATH."""
     tool_names = {
         "nmap": ("nmap",),
+        "ncat": ("ncat", "ncat.exe"),
         "radare2": ("radare2", "r2"),
         "ropgadget": ("ROPgadget", "ropgadget"),
         "exiftool": ("exiftool", "exiftool.exe"),
@@ -91,6 +92,7 @@ def discover_engine(path: str | None = None) -> ExecutionEngine:
             output_limit_bytes=256 * 1024),
         "openssl.version": Operation("openssl.version", "openssl", lambda _p: ["version"], timeout_seconds=10, output_limit_bytes=4096),
         "nmap.version": Operation("nmap.version", "nmap", lambda _p: ["--version"], timeout_seconds=10, output_limit_bytes=8192),
+        "ncat.version": Operation("ncat.version", "ncat", lambda _p: ["--version"], timeout_seconds=10, output_limit_bytes=8192),
         "readelf.version": Operation("readelf.version", "readelf", lambda _p: ["--version"], timeout_seconds=10, output_limit_bytes=4096),
         "strings.version": Operation("strings.version", "strings", lambda _p: ["--version"], timeout_seconds=10, output_limit_bytes=4096),
         "exiftool.version": Operation("exiftool.version", "exiftool", lambda _p: ["-ver"], timeout_seconds=10, output_limit_bytes=4096),

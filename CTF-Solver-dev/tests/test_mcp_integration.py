@@ -3,6 +3,7 @@ import base64
 import io
 import json
 import hashlib
+import re
 import os
 import tempfile
 import threading
@@ -11,7 +12,7 @@ import zipfile
 import struct
 import zlib
 from pathlib import Path
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 from mcp.shared.memory import create_connected_server_and_client_session
@@ -201,6 +202,173 @@ class McpRuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
             removed = await client.call_tool("delete_analysis_session", {"session_id": session_id})
             self.assertTrue(_tool_json(removed)["success"])
+
+    async def test_autonomous_web_investigation_solves_two_different_challenges(self):
+        fixtures = [
+            {"flag": "flag{planner_js_route_case}", "page": b'<html><title>Research portal</title><body><h1>Research portal</h1><script>fetch("/records/7").then(r=>r.json()).then(x=>document.body.dataset.loaded=x.secret)</script><form action="/evaluate" method="get"><label>Submit answer<input name="answer"></label><button>Check</button></form></body></html>',
+             "record_path": "/records/7"},
+            {"flag": "flag{planner_discovered_link_case}", "page": b'<html><title>Status board</title><body><h1>Status board</h1><a href="/public/diagnostic.json?view=guest">Public diagnostic report</a><form action="/judge" method="get"><label>Candidate token<input name="token"></label><button>Validate</button></form></body></html>',
+             "record_path": "/public/diagnostic.json?view=guest"},
+        ]
+        for fixture in fixtures:
+            class Challenge(BaseHTTPRequestHandler):
+                def do_GET(self):
+                    from urllib.parse import urlsplit, parse_qs
+                    route = urlsplit(self.path)
+                    if route.path == "/":
+                        body = fixture["page"]
+                        self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+                    elif route.path == urlsplit(fixture["record_path"]).path:
+                        payload = ({"id": 7, "owner": "another-player", "secret": fixture["flag"]}
+                                   if fixture["record_path"].startswith("/records/") else
+                                   {"report": "public diagnostics", "value": fixture["flag"], "account": "guest"})
+                        body = json.dumps(payload).encode()
+                        self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+                    elif route.path in {"/evaluate", "/judge"}:
+                        candidate = parse_qs(route.query).get("answer", parse_qs(route.query).get("token", [""]))[0]
+                        body = json.dumps({"accepted": candidate == fixture["flag"]}).encode()
+                        self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+                    else:
+                        self.send_error(404)
+                def log_message(self, *_args): pass
+
+            target = ThreadingHTTPServer(("127.0.0.1", 0), Challenge)
+            thread = threading.Thread(target=target.serve_forever, daemon=True); thread.start()
+            try:
+                async with create_connected_server_and_client_session(self.mcp_server) as client:
+                    await client.initialize()
+                    session_id = _tool_json(await client.call_tool("create_analysis_session", {}))["session_id"]
+                    port = target.server_port
+                    auth = _tool_json(await client.call_tool("authorize_ctf_target", {
+                        "session_id": session_id, "hosts": ["127.0.0.1"], "ports": [port],
+                        "protocols": ["http"], "browser": True, "http": True,
+                        "active_testing": True, "allow_local_targets": True,
+                    }))
+                    self.assertTrue(auth["success"], auth)
+                    result = _tool_json(await client.call_tool("run_ctf_investigation", {
+                        "session_id": session_id, "target_url": f"http://127.0.0.1:{port}/",
+                        "engines": ["web"],
+                        "budgets": {"max_browser_actions": 12, "max_http_requests": 4,
+                                    "max_response_body_bytes": 16384, "max_web_seconds": 30},
+                    }))
+                    self.assertTrue(result["success"], result)
+                    self.assertEqual("independently_verified", result["verification_status"], result)
+                    self.assertTrue(any(step["operation"] == "browser.navigate" for step in result["operations_performed"]))
+                    web = result["web_investigation"]
+                    self.assertEqual(fixture["flag"], web["candidate_flags"][0]["candidate"])
+                    self.assertTrue(any(f["analysis_method"] == "challenge_verifier_reproduction" for f in result["findings"]))
+                    self.assertTrue(any(fixture["record_path"].split("?")[0] in endpoint["url"] for endpoint in web["discovered_endpoints"]))
+                    self.assertTrue(web["request_response_evidence"])
+                    if fixture["record_path"].startswith("/records/"):
+                        self.assertFalse(web["request_response_evidence"][0]["obtained_separately"])
+                        self.assertTrue(web["browser_evidence"]["browser_response_body_evidence"])
+                        captured_body = web["browser_evidence"]["browser_response_body_evidence"][0]
+                        self.assertEqual("captured", captured_body["status"])
+                        self.assertTrue(captured_body["artifact"].startswith("Reports/BrowserEvidence-"))
+                    else:
+                        self.assertTrue(web["request_response_evidence"][0]["obtained_separately"])
+                    self.assertGreater(web["budgets_used"]["browser_actions"], 0)
+                    self.assertLessEqual(web["budgets_used"]["http_requests"], 4)
+                    report = _tool_json(await client.call_tool("download_session_artifact", {
+                        "session_id": session_id, "filename": result["report_reference"]}))
+                    persisted = json.loads(base64.b64decode(report["content"]))
+                    self.assertEqual("independently_verified", persisted["verification_status"])
+                    pending_cancel = threading.Event()
+                    ExecutionRequestHandler.active_investigations[(session_id, "00000000-0000-4000-8000-000000000001")] = pending_cancel
+                    await client.call_tool("delete_analysis_session", {"session_id": session_id})
+                    self.assertTrue(pending_cancel.is_set())
+                    self.assertNotIn((session_id, "00000000-0000-4000-8000-000000000001"),
+                                     ExecutionRequestHandler.active_investigations)
+            finally:
+                target.shutdown(); target.server_close(); thread.join(timeout=2)
+
+    async def test_synthetic_web_investigation_over_mcp(self):
+        class Challenge(BaseHTTPRequestHandler):
+            FLAG = "flag{synthetic_idor_regression}"
+            def do_GET(self):
+                from urllib.parse import urlsplit, parse_qs
+                route = urlsplit(self.path)
+                if route.path == "/":
+                    body = b'<html><title>CTF Profile</title><body><h1>Profiles</h1><form action="/profile"><input name="id"><select name="role"><option value="guest">Guest</option><option value="player">Player</option></select><button>Open profile</button></form><a href="/download">Download</a><script>document.cookie="fixture=synthetic; path=/";localStorage.setItem("fixture","local");sessionStorage.setItem("fixture","session");console.error("synthetic page error");fetch("/api/profile?id=2").then(r=>r.json()).then(x=>document.body.dataset.owner=x.owner)</script></body></html>'
+                    self.send_response(200); self.send_header("Content-Type", "text/html"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+                elif route.path == "/api/profile":
+                    body = json.dumps({"id": 2, "owner": "another-player", "flag": self.FLAG}).encode()
+                    self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+                elif route.path == "/verify":
+                    valid = parse_qs(route.query).get("flag") == [self.FLAG]
+                    body = json.dumps({"valid": valid}).encode(); self.send_response(200); self.send_header("Content-Type", "application/json"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+                elif route.path == "/download":
+                    body=b"synthetic challenge attachment"; self.send_response(200); self.send_header("Content-Disposition", "attachment; filename=clue.txt"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+                elif route.path == "/profile":
+                    body=b"<html><body>Profile opened</body></html>"; self.send_response(200); self.send_header("Content-Type", "text/html"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+                else:
+                    self.send_error(404)
+            def log_message(self, *_args): pass
+
+        target = ThreadingHTTPServer(("127.0.0.1", 0), Challenge)
+        thread = threading.Thread(target=target.serve_forever, daemon=True); thread.start()
+        try:
+            async with create_connected_server_and_client_session(self.mcp_server) as client:
+                await client.initialize()
+                tools = {item.name for item in (await client.list_tools()).tools}
+                self.assertTrue({"browser_wait_for", "browser_get_network_log", "analyze_web_evidence", "web_http_request"} <= tools)
+                session_id = _tool_json(await client.call_tool("create_analysis_session", {}))["session_id"]
+                port = target.server_port
+                authorization = _tool_json(await client.call_tool("authorize_ctf_target", {
+                    "session_id": session_id, "hosts": ["127.0.0.1"], "ports": [port],
+                    "protocols": ["http"], "browser": True, "http": True,
+                    "tcp": False, "allow_local_targets": True,
+                }))
+                self.assertTrue(authorization["success"], authorization)
+                started = _tool_json(await client.call_tool("browser_start", {"session_id": session_id, "headless": False}))
+                self.assertTrue(started["success"], started)
+                browser_id = started["browser_session_id"]
+                await client.call_tool("browser_navigate", {"session_id": session_id, "browser_session_id": browser_id, "url": f"http://127.0.0.1:{port}/"})
+                await client.call_tool("browser_wait_for", {"session_id": session_id, "browser_session_id": browser_id, "selector": "h1", "state": "visible"})
+                page = _tool_json(await client.call_tool("browser_snapshot", {"session_id": session_id, "browser_session_id": browser_id}))
+                self.assertIn("/api/profile?id=2", page["dom_html"])
+                form = _tool_json(await client.call_tool("browser_get_forms", {"session_id": session_id, "browser_session_id": browser_id}))
+                self.assertEqual("id", form["forms"][0]["fields"][0]["name"])
+                await client.call_tool("browser_fill", {"session_id": session_id, "browser_session_id": browser_id, "selector": "input[name=id]", "value": "2"})
+                await client.call_tool("browser_select", {"session_id": session_id, "browser_session_id": browser_id, "selector": "select[name=role]", "value": "player"})
+                await client.call_tool("browser_press", {"session_id": session_id, "browser_session_id": browser_id, "selector": "input[name=id]", "key": "Enter"})
+                self.assertIn("/profile?id=2", _tool_json(await client.call_tool("browser_get_page_info", {"session_id": session_id, "browser_session_id": browser_id}))["url"])
+                await client.call_tool("browser_navigate", {"session_id": session_id, "browser_session_id": browser_id, "url": f"http://127.0.0.1:{port}/"})
+                await client.call_tool("browser_wait", {"session_id": session_id, "browser_session_id": browser_id, "milliseconds": 150})
+                cookies = _tool_json(await client.call_tool("browser_get_cookies", {"session_id": session_id, "browser_session_id": browser_id}))
+                self.assertTrue(any(cookie["name"] == "fixture" for cookie in cookies["cookies"]))
+                storage = _tool_json(await client.call_tool("browser_get_storage", {"session_id": session_id, "browser_session_id": browser_id}))
+                self.assertEqual("local", storage["storage"]["localStorage"]["fixture"])
+                self.assertEqual("session", storage["storage"]["sessionStorage"]["fixture"])
+                console = _tool_json(await client.call_tool("browser_get_console", {"session_id": session_id, "browser_session_id": browser_id}))
+                self.assertTrue(any("synthetic page error" in entry["text"] for entry in console["entries"]))
+                await client.call_tool("browser_screenshot", {"session_id": session_id, "browser_session_id": browser_id})
+                download_click = _tool_json(await client.call_tool("browser_click", {"session_id": session_id, "browser_session_id": browser_id, "text": "Download"}))
+                self.assertTrue(download_click["success"], download_click)
+                downloads = _tool_json(await client.call_tool("browser_download", {"session_id": session_id, "browser_session_id": browser_id}))
+                self.assertIn("downloads", downloads, downloads)
+                self.assertTrue(any(item.get("status") == "saved" for item in downloads["downloads"]), downloads)
+                network = _tool_json(await client.call_tool("browser_get_network_log", {"session_id": session_id, "browser_session_id": browser_id}))
+                self.assertTrue(any("/api/profile" in item.get("url", "") for item in network["entries"]))
+                api_request=next(item for item in network["entries"] if item["kind"]=="request" and "/api/profile" in item["url"])
+                self.assertTrue(any(item["kind"]=="response" and item.get("request_id")==api_request.get("request_id") for item in network["entries"]))
+                js_routes = re.findall(r"/api/[A-Za-z0-9_/?=&-]+", page["dom_html"])
+                self.assertTrue(js_routes)
+                endpoint = js_routes[0]
+                response = _tool_json(await client.call_tool("web_http_request", {"session_id": session_id, "method": "GET", "url": f"http://127.0.0.1:{port}{endpoint}"}))
+                self.assertEqual(200, response["status_code"])
+                analysis = _tool_json(await client.call_tool("analyze_web_evidence", {"session_id": session_id, "source_file": endpoint, "text": response["body_preview"]}))
+                self.assertTrue(analysis["success"])
+                flag = json.loads(response["body_preview"])["flag"]
+                validation = _tool_json(await client.call_tool("web_http_request", {"session_id": session_id, "method": "GET", "url": f"http://127.0.0.1:{port}/verify?flag={flag}"}))
+                self.assertTrue(json.loads(validation["body_preview"])["valid"])
+                report = {"status": "completed", "hypothesis": "profile API does not enforce object ownership", "evidence": ["browser-discovered API request", "HTTP response exposed another player's profile", "challenge verifier accepted recovered candidate"], "candidate_flag": flag, "verification_status": "independently_verified_by_synthetic_checker"}
+                saved = _tool_json(await client.call_tool("save_analysis_result", {"session_id": session_id, "key": "phase17_report", "value": json.dumps(report)}))
+                self.assertTrue(saved["success"])
+                await client.call_tool("browser_close", {"session_id": session_id, "browser_session_id": browser_id})
+                self.assertTrue(_tool_json(await client.call_tool("delete_analysis_session", {"session_id": session_id}))["success"])
+        finally:
+            target.shutdown(); target.server_close(); thread.join(timeout=2)
 
 
 def _tool_json(result):

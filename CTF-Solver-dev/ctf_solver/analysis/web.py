@@ -45,3 +45,41 @@ def analyze_web(path: str|Path,source_name:str|None=None,jwt_hs256_key:str|None=
    findings.append(make_finding("Decoded JWT-like header and claims",{"header":header,"claims":payload,"signature_status":signature_status,"signature_verified":signature_status=="valid"},name,"jwt_payload_decode_and_optional_hs256_verify",.9 if signature_status=="valid" else .8,"Treat claims as untrusted unless the signature is valid with a challenge-provided key").to_dict())
   except (ValueError,UnicodeDecodeError,json.JSONDecodeError):pass
  return {"success":True,"status":"analyzed","engine":"web","findings":findings,"capabilities":{"offline_html_source_triage":True,"jwt_payload_decode":True,"jwt_hs256_verification":True,"active_http_testing":False,"target_authorization":False},"verification_status":"unverified"}
+
+def analyze_web_evidence(text: str, source_name: str="live-response", jwt_hs256_key: str|None=None)->dict[str,Any]:
+ """Analyze bounded text obtained by a scoped browser or HTTP request.
+
+ Findings are leads and evidence records only; response patterns never confirm a vulnerability.
+ """
+ from .models import make_finding
+ if not isinstance(text,str) or len(text.encode("utf-8"))>1024*1024:
+  return {"success":False,"status":"invalid_arguments","engine":"web","findings":[],"error":"text must be a string no larger than 1 MiB"}
+ if not isinstance(source_name,str) or not source_name or len(source_name)>256:
+  return {"success":False,"status":"invalid_arguments","engine":"web","findings":[],"error":"source_name must contain 1 to 256 characters"}
+ if jwt_hs256_key is not None and (not isinstance(jwt_hs256_key,str) or len(jwt_hs256_key)>4096):
+  return {"success":False,"status":"invalid_arguments","engine":"web","findings":[],"error":"jwt_hs256_key must be at most 4096 characters"}
+ data=text.encode("utf-8","replace");findings=[]
+ if "<html" in text[:8192].lower() or "<form" in text[:8192].lower():
+  try:
+   parser=_HTML();parser.feed(text[:1024*1024])
+   evidence={"forms":parser.forms[:100],"inputs":parser.inputs[:200],"links":parser.links[:200],"scripts":parser.scripts[:100]}
+   findings.append(make_finding("Extracted live response HTML structure",evidence,source_name,"live_html_structure_parse",.9,"Review routes and form behavior using the authorized target scope").to_dict())
+  except Exception: pass
+ routes=sorted(set(re.findall(r"['\"]((?:/api/|/auth/|/admin(?:/|['\"])|/login(?:/|['\"]))[A-Za-z0-9_./?=&-]{0,180})['\"]",text)))[:200]
+ if routes:
+  findings.append(make_finding("Found route-like strings in scoped web evidence",{"routes":routes},source_name,"live_route_string_scan",.65,"Confirm each route through an in-scope browser or HTTP request").to_dict())
+ for label,pattern in _RULES.items():
+  matches=[{"offset":m.start(),"sample":m.group().decode("utf-8","replace")[:180]} for m in re.finditer(pattern,data,re.I)][:40]
+  if matches:
+   findings.append(make_finding("Found a heuristic web-source pattern for manual review",{"pattern":label,"matches":matches},source_name,"live_response_pattern",.4,"Reproduce the behavior harmlessly before considering a vulnerability confirmed").to_dict())
+ for match in re.finditer(r"(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{8,})\.([A-Za-z0-9_-]{8,})\.([A-Za-z0-9_-]{8,})(?![A-Za-z0-9_-])",text):
+  try:
+   parts=match.groups();decode=lambda value:base64.urlsafe_b64decode(value+"="*((4-len(value)%4)%4))
+   header=json.loads(decode(parts[0]));claims=json.loads(decode(parts[1]));verified=False;status="not_checked"
+   if jwt_hs256_key is not None and header.get("alg")=="HS256":
+    expected=base64.urlsafe_b64encode(hmac.new(jwt_hs256_key.encode(),(parts[0]+"."+parts[1]).encode(),hashlib.sha256).digest()).rstrip(b"=").decode()
+    verified=hmac.compare_digest(expected,parts[2]);status="valid" if verified else "invalid"
+   elif jwt_hs256_key is not None:status="unsupported_algorithm"
+   findings.append(make_finding("Decoded a JWT-like token in scoped web evidence",{"header":header,"claims":claims,"signature_status":status,"signature_verified":verified},source_name,"live_jwt_decode_optional_hs256_verify",.9 if verified else .8,"Treat claims as untrusted unless signature verification succeeds with the challenge-provided key").to_dict())
+  except (ValueError,UnicodeDecodeError,json.JSONDecodeError):pass
+ return {"success":True,"status":"analyzed","engine":"web","findings":findings,"verification_status":"unverified","capabilities":{"live_response_triage":True,"active_http_testing":False,"vulnerabilities_confirmed":False}}

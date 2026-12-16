@@ -52,7 +52,7 @@ class KaliToolsClient:
             path = endpoint
         elif endpoint.startswith("api/session/"):
             session_id = endpoint.split("/")[2]
-            path = f"api/sessions/{session_id}"
+            path = f"api/sessions/{session_id}/context" if endpoint.endswith("/context") else f"api/sessions/{session_id}"
         elif endpoint == "api/file/list":
             path = f"api/sessions/{params.get('session_id', '')}/artifacts"
         else:
@@ -110,6 +110,29 @@ class KaliToolsClient:
 
     def run_analysis(self, session_id: str, operation: str, parameters: Dict[str, Any]) -> Dict[str, Any]:
         return self.safe_post("api/analysis/run", {"session_id": session_id, "operation": operation, "parameters": parameters})
+
+    def scoped_web_call(self, endpoint: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        allowed = {
+            "api/web/scope", "api/web/http", "api/web/tcp-connect", "api/web/tcp-send",
+            "api/web/tcp-receive", "api/web/tcp-status", "api/web/tcp-close",
+            "api/browser/start", "api/browser/navigate", "api/browser/snapshot",
+            "api/browser/screenshot", "api/browser/click", "api/browser/fill",
+            "api/browser/select", "api/browser/press", "api/browser/wait",
+            "api/browser/wait_for",
+            "api/browser/page_info", "api/browser/links", "api/browser/forms",
+            "api/browser/cookies", "api/browser/storage", "api/browser/network",
+            "api/browser/console", "api/browser/download", "api/browser/close",
+        }
+        if endpoint not in allowed:
+            return {"success": False, "status": "unsupported", "error": "Web operation is not registered"}
+        try:
+            response = requests.post(f"{self.server_url}/{endpoint}", json=payload,
+                timeout=min(self.timeout, 45), headers=self._headers())
+            return response.json()
+        except requests.exceptions.RequestException as error:
+            return {"success": False, "status": "service_error", "error": type(error).__name__}
+        except ValueError:
+            return {"success": False, "status": "service_error", "error": "Execution service returned invalid JSON"}
     
     def check_health(self) -> Dict[str, Any]:
         """
@@ -635,11 +658,12 @@ def setup_mcp_server(kali_client: KaliToolsClient) -> FastMCP:
     def run_ctf_investigation(session_id: str, filenames: list[str] | None = None,
                               engines: list[str] | None = None,
                               budgets: Dict[str, int] | None = None,
-                              investigation_id: str | None = None) -> Dict[str, Any]:
-        """Run bounded evidence-driven analysis; pass a UUID to allow another MCP call to cancel it. No challenge binaries or checkers are executed."""
+                              investigation_id: str | None = None,
+                              target_url: str | None = None) -> Dict[str, Any]:
+        """Run bounded evidence-driven analysis; with target_url, autonomously investigate only after authorize_ctf_target grants browser and HTTP scope. Pass an investigation UUID to allow cancellation. No challenge binaries or checkers are executed."""
         return kali_client.run_analysis(session_id, "analysis.investigate", {
             "filenames": filenames, "engines": engines, "budgets": budgets,
-            "investigation_id": investigation_id,
+            "investigation_id": investigation_id, "target_url": target_url,
         })
 
     @mcp.tool()
@@ -671,6 +695,14 @@ def setup_mcp_server(kali_client: KaliToolsClient) -> FastMCP:
     def analyze_web_artifact(session_id: str, filename: str, jwt_hs256_key: Optional[str] = None) -> Dict[str, Any]:
         """Inspect stored HTML/source offline for routes, forms, selected vulnerability patterns, and JWT-like payloads; optionally verify HS256 with a challenge-provided key. Does not contact targets."""
         return kali_client.run_analysis(session_id, "web.file", {"filename": filename, "jwt_hs256_key": jwt_hs256_key})
+
+    @mcp.tool(annotations={"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True})
+    def analyze_web_evidence(session_id: str, text: str, source_file: str = "live-response",
+                             jwt_hs256_key: Optional[str] = None) -> Dict[str, Any]:
+        """Analyze bounded text copied from a scoped browser or HTTP response. Findings are hypotheses and are never vulnerability confirmations."""
+        return kali_client.run_analysis(session_id, "web.evidence", {
+            "text": text, "source_file": source_file, "jwt_hs256_key": jwt_hs256_key,
+        })
 
     @mcp.tool()
     def analyze_misc_artifact(session_id: str, filename: str) -> Dict[str, Any]:
@@ -2837,6 +2869,160 @@ ganache-cli --fork mainnet_url
 - [ ] Gas optimization issues noted
 - [ ] Front-running possibilities assessed
 """
+
+    # Windows-native authorized web and TCP capabilities. Every operation is
+    # session-scoped and is enforced by the authenticated loopback service.
+    def _web(endpoint: str, **payload: Any) -> Dict[str, Any]:
+        return kali_client.scoped_web_call(endpoint, payload)
+
+    @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False})
+    def authorize_ctf_target(session_id: str, hosts: list[str], ports: list[int], protocols: list[str],
+                             browser: bool = False, http: bool = False, tcp: bool = False,
+                             active_testing: bool = False, allow_local_targets: bool = False) -> Dict[str, Any]:
+        """Record explicit per-session authorization before any live web/TCP access.
+        Localhost/private addresses are blocked unless allow_local_targets is explicitly true.
+        State-changing HTTP and DELETE require active_testing=true; no scanning or brute force is provided.
+        """
+        return _web("api/web/scope", session_id=session_id, scope={"hosts": hosts, "ports": ports,
+            "protocols": protocols, "browser": browser, "http": http, "tcp": tcp,
+            "active_testing": active_testing, "allow_local_targets": allow_local_targets})
+
+    @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False})
+    def web_http_request(session_id: str, method: str, url: str, headers: Dict[str, str] = {},
+                         json_body: Any = None, form: Dict[str, Any] = {}, body: str = "",
+                         timeout: float = 10, max_bytes: int = 1048576,
+                         include_sensitive: bool = False) -> Dict[str, Any]:
+        """Make one bounded HTTP request to the exact authorized host/port. Redirects are revalidated, environment proxies are disabled, and secrets in headers/body are redacted by default. Set include_sensitive=true only when a challenge requires viewing sensitive values. POST/PUT/PATCH/DELETE require active_testing authorization. No scanning or brute force."""
+        payload = {"session_id": session_id, "method": method, "url": url, "headers": headers,
+                   "timeout": timeout, "max_bytes": max_bytes}
+        payload["include_sensitive"] = include_sensitive
+        if json_body is not None: payload["json_body"] = json_body
+        if form: payload["form"] = form
+        if body: payload["body"] = body
+        return _web("api/web/http", **payload)
+
+    @mcp.tool()
+    def browser_start(session_id: str, headless: bool = False, browser: str = "edge") -> Dict[str, Any]:
+        """Start an isolated headed-by-default Edge session, or Chrome when installed. Headed mode opens on this Windows desktop."""
+        return _web("api/browser/start", session_id=session_id, headless=headless, browser_name=browser)
+
+    @mcp.tool()
+    def browser_navigate(session_id: str, browser_session_id: str, url: str) -> Dict[str, Any]:
+        """Navigate the session's browser to an authorized URL. Out-of-scope subresources and redirects are blocked."""
+        return _web("api/browser/navigate", session_id=session_id, browser_session_id=browser_session_id, url=url)
+
+    @mcp.tool()
+    def browser_snapshot(session_id: str, browser_session_id: str, include_sensitive: bool = False) -> Dict[str, Any]:
+        """Return bounded visible text, DOM markup, and accessibility tree. Secret-like values are redacted unless include_sensitive=true."""
+        return _web("api/browser/snapshot", session_id=session_id, browser_session_id=browser_session_id, include_sensitive=include_sensitive)
+
+    @mcp.tool()
+    def browser_screenshot(session_id: str, browser_session_id: str, full_page: bool = False) -> Dict[str, Any]:
+        """Capture a screenshot as an artifact in the session workspace."""
+        return _web("api/browser/screenshot", session_id=session_id, browser_session_id=browser_session_id, full_page=full_page)
+
+    @mcp.tool()
+    def browser_click(session_id: str, browser_session_id: str, text: str = "", selector: str = "", exact: bool = False) -> Dict[str, Any]:
+        """Click an accessible text label or a supplied CSS selector; semantic text is preferred."""
+        return _web("api/browser/click", session_id=session_id, browser_session_id=browser_session_id, text=text, selector=selector, exact=exact)
+
+    @mcp.tool()
+    def browser_fill(session_id: str, browser_session_id: str, selector: str, value: str) -> Dict[str, Any]:
+        """Fill a form control selected by CSS locator in this browser session."""
+        return _web("api/browser/fill", session_id=session_id, browser_session_id=browser_session_id, selector=selector, value=value)
+
+    @mcp.tool()
+    def browser_select(session_id: str, browser_session_id: str, selector: str, value: str) -> Dict[str, Any]:
+        """Select an option by value from a form select control."""
+        return _web("api/browser/select", session_id=session_id, browser_session_id=browser_session_id, selector=selector, value=value)
+
+    @mcp.tool()
+    def browser_press(session_id: str, browser_session_id: str, selector: str, key: str) -> Dict[str, Any]:
+        """Press a keyboard key while a selected control is focused."""
+        return _web("api/browser/press", session_id=session_id, browser_session_id=browser_session_id, selector=selector, key=key)
+
+    @mcp.tool()
+    def browser_wait(session_id: str, browser_session_id: str, milliseconds: int = 1000) -> Dict[str, Any]:
+        """Wait up to 10 seconds for an explicitly chosen amount of time."""
+        return _web("api/browser/wait", session_id=session_id, browser_session_id=browser_session_id, milliseconds=milliseconds)
+
+    @mcp.tool()
+    def browser_wait_for(session_id: str, browser_session_id: str, selector: str,
+                         state: str = "visible", timeout_ms: int = 5000) -> Dict[str, Any]:
+        """Wait for a CSS locator to become attached, detached, visible, or hidden."""
+        return _web("api/browser/wait_for", session_id=session_id, browser_session_id=browser_session_id,
+                    selector=selector, state=state, timeout_ms=timeout_ms)
+
+    @mcp.tool()
+    def browser_get_page_info(session_id: str, browser_session_id: str) -> Dict[str, Any]:
+        """Get the current URL, document title, and viewport dimensions."""
+        return _web("api/browser/page_info", session_id=session_id, browser_session_id=browser_session_id)
+
+    @mcp.tool()
+    def browser_get_links(session_id: str, browser_session_id: str) -> Dict[str, Any]:
+        """List up to 200 page links with visible labels and resolved URLs."""
+        return _web("api/browser/links", session_id=session_id, browser_session_id=browser_session_id)
+
+    @mcp.tool()
+    def browser_get_forms(session_id: str, browser_session_id: str) -> Dict[str, Any]:
+        """Inspect up to 100 forms and their field names/types without submitting them."""
+        return _web("api/browser/forms", session_id=session_id, browser_session_id=browser_session_id)
+
+    @mcp.tool()
+    def browser_get_cookies(session_id: str, browser_session_id: str) -> Dict[str, Any]:
+        """Explicitly inspect cookies for this isolated challenge browser context. Treat cookie values as secrets."""
+        return _web("api/browser/cookies", session_id=session_id, browser_session_id=browser_session_id)
+
+    @mcp.tool()
+    def browser_get_storage(session_id: str, browser_session_id: str) -> Dict[str, Any]:
+        """Explicitly inspect this challenge context's localStorage and sessionStorage; values may be secrets."""
+        return _web("api/browser/storage", session_id=session_id, browser_session_id=browser_session_id)
+
+    @mcp.tool()
+    def browser_get_network_log(session_id: str, browser_session_id: str) -> Dict[str, Any]:
+        """Read the latest 100 bounded request/response metadata entries. Authorization and cookie headers are redacted."""
+        return _web("api/browser/network", session_id=session_id, browser_session_id=browser_session_id)
+
+    @mcp.tool()
+    def browser_get_console(session_id: str, browser_session_id: str) -> Dict[str, Any]:
+        """Read the latest bounded JavaScript console messages."""
+        return _web("api/browser/console", session_id=session_id, browser_session_id=browser_session_id)
+
+    @mcp.tool()
+    def browser_download(session_id: str, browser_session_id: str) -> Dict[str, Any]:
+        """List downloads captured in this browser session; downloaded files are stored in the session workspace."""
+        return _web("api/browser/download", session_id=session_id, browser_session_id=browser_session_id)
+
+    @mcp.tool()
+    def browser_close(session_id: str, browser_session_id: str) -> Dict[str, Any]:
+        """Close the isolated Edge context and destroy its cookies, storage, and browser state."""
+        return _web("api/browser/close", session_id=session_id, browser_session_id=browser_session_id)
+
+    @mcp.tool()
+    def tcp_connect(session_id: str, host: str, port: int, tls: bool = False, timeout: float = 5) -> Dict[str, Any]:
+        """Connect to one explicitly authorized TCP/TLS target using bounded native Python sockets; returns a TCP session ID and initial banner."""
+        return _web("api/web/tcp-connect", session_id=session_id, host=host, port=port, tls=tls, timeout=timeout)
+
+    @mcp.tool()
+    def tcp_send(session_id: str, tcp_session_id: str, text: str = "", hex_data: str = "") -> Dict[str, Any]:
+        """Send bounded UTF-8 text or hex bytes to an existing authorized interactive TCP session."""
+        return _web("api/web/tcp-send", session_id=session_id, tcp_session_id=tcp_session_id,
+                    text=text if text else None, hex_data=hex_data if hex_data else None)
+
+    @mcp.tool()
+    def tcp_receive(session_id: str, tcp_session_id: str, timeout: float = 1, max_bytes: int = 8192) -> Dict[str, Any]:
+        """Receive a bounded amount of output from the same TCP session."""
+        return _web("api/web/tcp-receive", session_id=session_id, tcp_session_id=tcp_session_id, timeout=timeout, max_bytes=max_bytes)
+
+    @mcp.tool()
+    def tcp_status(session_id: str, tcp_session_id: str) -> Dict[str, Any]:
+        """Check whether an authorized TCP session remains connected."""
+        return _web("api/web/tcp-status", session_id=session_id, tcp_session_id=tcp_session_id)
+
+    @mcp.tool()
+    def tcp_close(session_id: str, tcp_session_id: str) -> Dict[str, Any]:
+        """Close an interactive TCP session."""
+        return _web("api/web/tcp-close", session_id=session_id, tcp_session_id=tcp_session_id)
 
     return mcp
 
