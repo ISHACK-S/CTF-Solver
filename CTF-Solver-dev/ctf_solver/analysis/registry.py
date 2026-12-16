@@ -11,6 +11,10 @@ from .forensics import analyze_forensics, compare_hid_captures
 from .crypto.z3_adapter import capability_status, solve_xor_crib
 from .crypto.transformations import analyze_transform_chain, search_reverse_add_xor
 from .crypto.hashes import analyze_hash
+from .crypto.planner import inspect_crypto_workspace
+from .crypto.prng import analyze_lcg_xor
+from .crypto.modern import inspect_modern_crypto
+from .crypto.source import inspect_crypto_source
 from .orchestrator import analyze_challenge
 from .reverse_engineering import analyze_binary
 from .pwn import analyze_pwn
@@ -22,12 +26,16 @@ from .investigation import run_investigation
 ANALYSIS_OPERATIONS = {
     "crypto.text": "Crypto text reconnaissance",
     "crypto.pipeline": "Automatic bounded cryptanalysis pipeline",
+    "crypto.plan": "Evidence-ranked Crypto strategy planning over session artifacts",
     "crypto.classical": "Specific classical-cipher analysis",
     "crypto.classical.apply": "Apply explicitly evidenced classical parameters",
     "crypto.xor.repeating": "Repeating-key XOR analysis",
     "crypto.transform_chain": "Apply an allow-listed transformation chain",
     "crypto.transform_search.reverse_add_xor": "Bounded reverse/add/XOR parameter search",
     "crypto.rsa": "RSA weakness detection",
+    "crypto.prng": "Bounded LCG state-trace fitting and XOR stream reproduction",
+    "crypto.modern.inspect": "Structural modern-cipher and nonce/IV reuse triage",
+    "crypto.source.inspect": "Static custom cryptography source inspection without execution",
     "crypto.hash.identify_verify": "Common digest-length classification and supplied-candidate verification",
     "crypto.z3.status": "Optional Z3 capability status",
     "crypto.z3.solve_xor_crib": "Bounded Z3 single-byte XOR crib constraints",
@@ -66,6 +74,8 @@ UNSUPPORTED_ENGINES = {
 
 
 def run_analysis(operation: str, parameters: dict[str, Any], workspace: Path, *, web_runtime: dict[str, Any] | None = None) -> dict[str, Any]:
+    if operation == "crypto.plan":
+        return inspect_crypto_workspace(workspace, parameters.get("filenames"))
     if operation == "crypto.text":
         return analyze_crypto(parameters.get("text"), str(parameters.get("source_file", "input")))
     if operation == "web.evidence":
@@ -102,6 +112,30 @@ def run_analysis(operation: str, parameters: dict[str, Any], workspace: Path, *,
         return search_reverse_add_xor(parameters.get("values"), parameters.get("max_offset", 32), parameters.get("max_candidates", 10))
     if operation == "crypto.rsa":
         return analyze_rsa(parameters, str(parameters.get("source_file", "rsa_parameters")))
+    if operation == "crypto.prng":
+        filename = parameters.get("ciphertext_filename")
+        if not isinstance(filename, str):
+            return {"success": False, "status": "invalid_arguments", "engine": "crypto", "findings": [], "error": "ciphertext_filename is required"}
+        try:
+            path = _safe_artifact_path(workspace, filename)
+            ciphertext = path.read_bytes()
+        except (ValueError, FileNotFoundError, OSError) as error:
+            return {"success": False, "status": "invalid_arguments", "engine": "crypto", "findings": [], "error": str(error)}
+        try:
+            known = bytes.fromhex(parameters["known_plaintext"]) if parameters.get("known_plaintext") is not None else None
+        except (ValueError, TypeError):
+            return {"success": False, "status": "invalid_arguments", "engine": "crypto", "findings": [], "error": "known_plaintext must be hexadecimal bytes"}
+        return analyze_lcg_xor(parameters.get("trace"), ciphertext, filename, known)
+    if operation == "crypto.modern.inspect":
+        return inspect_modern_crypto(parameters.get("records"), parameters.get("ciphertext_hex"), str(parameters.get("source_file", "crypto_metadata")))
+    if operation == "crypto.source.inspect":
+        filename = parameters.get("filename")
+        if not isinstance(filename, str):
+            return {"success": False, "status": "invalid_arguments", "engine": "crypto", "findings": [], "error": "filename is required"}
+        try: path = _safe_artifact_path(workspace, filename)
+        except (ValueError, FileNotFoundError) as error:
+            return {"success": False, "status": "invalid_arguments", "engine": "crypto", "findings": [], "error": str(error)}
+        return inspect_crypto_source(path, filename)
     if operation == "crypto.hash.identify_verify":
         return analyze_hash(parameters.get("digest"), parameters.get("candidate"), parameters.get("algorithms"))
     if operation == "crypto.z3.status":

@@ -12,6 +12,7 @@ from ..models import make_finding
 
 MAX_RECORDS = 64
 MAX_INTEGER_BITS = 8192
+MAX_FERMAT_STEPS = 50000
 
 
 def analyze_rsa(parameters: dict[str, Any], source_file: str = "rsa_parameters") -> dict[str, Any]:
@@ -42,9 +43,27 @@ def analyze_rsa(parameters: dict[str, Any], source_file: str = "rsa_parameters")
     candidates = []
     for index, record in enumerate(records):
         evidence = {"record": index, "modulus_bits": record["n"].bit_length(), "public_exponent": record["e"], "ciphertext_present": "c" in record}
+        if record["n"].bit_length() < 2048:
+            evidence["modulus_size_assessment"] = "below a contemporary RSA modulus size baseline; this is a key-strength warning, not proof of recoverability"
         if record["e"] <= 5:
             evidence["low_exponent_note"] = "Small e is not by itself a vulnerability; unpadded m^e < n or broadcast reuse conditions must also hold"
         findings.append(make_finding("Inspected RSA modulus size and public exponent", evidence, source_file, "rsa_parameter_profile", 1.0, "Check key generation quality and whether ciphertext padding is used").to_dict())
+
+    fermat_budget = MAX_FERMAT_STEPS
+    for index, record in enumerate(records):
+        if fermat_budget <= 0: break
+        factors, used = _fermat_factor(record["n"], min(fermat_budget, 5000 if record["n"].bit_length() > 2048 else 20000))
+        fermat_budget -= used
+        if not factors: continue
+        p, q = factors
+        evidence = {"record": index, "factors": [str(p), str(q)], "steps": used,
+            "factor_product_verified": p * q == record["n"], "primality_checks": "bounded Miller-Rabin probable-prime checks"}
+        findings.append(make_finding("RSA modulus factors are close enough for bounded Fermat factorization",
+            evidence, source_file, "fermat_close_prime_factorization", .98,
+            "Re-encrypt recovered plaintext and treat the weak modulus as challenge evidence").to_dict())
+        decrypted = _decrypt_from_factor(record, p)
+        if decrypted is not None:
+            candidates.append({"attack": "fermat_close_primes", "record": index, **decrypted, "verified": True})
 
     shared = []
     for right in range(1, len(records)):
@@ -168,6 +187,23 @@ def _decrypt_from_factor(record: dict[str, int], factor: int):
         return None
     d = pow(record["e"], -1, phi)
     return _decrypt_record(record, d)
+
+
+def _fermat_factor(n: int, max_steps: int) -> tuple[tuple[int, int] | None, int]:
+    """Bounded exact-integer Fermat search; return factors only after product checks."""
+    if n <= 3 or n % 2 == 0 or type(max_steps) is not int or max_steps < 0:
+        return None, 0
+    a = math.isqrt(n)
+    if a * a < n: a += 1
+    for steps in range(1, max_steps + 1):
+        b2 = a * a - n
+        b = math.isqrt(b2)
+        if b * b == b2:
+            p, q = a - b, a + b
+            if p > 1 and p * q == n and _probable_prime(p) and _probable_prime(q):
+                return (p, q), steps
+        a += 1
+    return None, max_steps
 
 
 def _decrypt_record(record: dict[str, int], private_exponent: int):
