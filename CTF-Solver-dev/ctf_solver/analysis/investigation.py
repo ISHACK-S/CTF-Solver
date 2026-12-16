@@ -15,7 +15,9 @@ from typing import Any
 from .orchestrator import ENGINES, classify_file
 
 REGISTERED_STEP_OPERATIONS = {
-    "crypto.text", "forensics.file", "reverse_engineering.file",
+    "crypto.text", "crypto.plan", "crypto.pipeline", "crypto.classical", "crypto.rsa",
+    "crypto.xor.repeating", "crypto.prng", "crypto.modern.inspect", "crypto.source.inspect",
+    "crypto.hash.identify_verify", "forensics.file", "reverse_engineering.file",
     "reverse_engineering.disassemble", "reverse_engineering.native_tools", "pwn.file", "web.file", "misc.file",
 }
 DEFAULT_BUDGETS = {
@@ -77,6 +79,10 @@ def run_investigation(workspace: Path, parameters: dict[str, Any], execute: Any,
         requested_files = parameters.get("filenames")
         requested_engines = parameters.get("engines")
         target_url = parameters.get("target_url")
+        candidate_verifier_sha256 = parameters.get("candidate_verifier_sha256")
+        if candidate_verifier_sha256 is not None and (not isinstance(candidate_verifier_sha256, str)
+                or not re.fullmatch(r"[0-9a-fA-F]{64}", candidate_verifier_sha256)):
+            raise ValueError("candidate_verifier_sha256 must be a 64-character SHA-256 digest")
         if target_url is not None and (not isinstance(target_url, str) or len(target_url) > 2048):
             raise ValueError("target_url must be a URL string of at most 2048 characters")
         investigation_id = str(uuid.UUID(parameters["investigation_id"])) if parameters.get("investigation_id") else str(uuid.uuid4())
@@ -255,6 +261,8 @@ def run_investigation(workspace: Path, parameters: dict[str, Any], execute: Any,
             break
 
         handoffs = _handoff_actions(action, enriched, files, selected, budgets, queued, visited)
+        if operation == "crypto.plan":
+            handoffs.extend(_crypto_strategy_actions(action, result, files, selected, budgets, queued, visited))
         for handoff in handoffs:
             handoff_key = _action_key(handoff)
             if handoff_key in queued or handoff_key in visited:
@@ -312,6 +320,21 @@ def run_investigation(workspace: Path, parameters: dict[str, Any], execute: Any,
         stopping_reason = "candidate_found_investigation_completed_unverified"
 
     _mark_independent_candidates(candidates, trace)
+    verifier_used = False
+    if candidate_verifier_sha256 is not None:
+        expected_digest = candidate_verifier_sha256.lower()
+        for candidate in candidates.values():
+            actual_digest = hashlib.sha256(candidate["value"].encode("utf-8")).hexdigest()
+            if actual_digest == expected_digest:
+                candidate["challenge_checker_verified"] = True
+                candidate["verification_status"] = "challenge-verified"
+                candidate["status"] = "challenge-verified"
+                candidate["verification_evidence"] = {"method": "caller_supplied_sha256", "candidate_sha256": actual_digest}
+                verifier_used = True
+            candidate["lifecycle"] = ["discovered"] + (["decoded"] if candidate.get("evidence_sources") else [])
+            if candidate.get("flag_format_status") == "valid": candidate["lifecycle"].append("structurally_validated")
+            if candidate.get("independently_reproduced"): candidate["lifecycle"].append("independently_reproduced")
+            if candidate.get("challenge_checker_verified"): candidate["lifecycle"].append("challenge-verified")
     candidate_flags = list(candidates.values()) + ([live_candidate] if live_candidate else [])
     from ..checkers import discover_checkers
     checker_candidates = discover_checkers(root, [item["path"] for item in files])
@@ -328,7 +351,8 @@ def run_investigation(workspace: Path, parameters: dict[str, Any], execute: Any,
         "hypothesis_updates": list(hypotheses.values()),
         "cross_engine_handoffs": [item for item in trace if item.get("handoff_from")],
         "candidate_flags": candidate_flags,
-        "verification_status": (live_web or {}).get("verification", {}).get("status", "unverified"),
+        "verification_status": ((live_web or {}).get("verification", {}).get("status", "unverified")
+            if live_web else ("challenge-verified" if verifier_used else "unverified")),
         "web_investigation": live_web,
         "stopping_reason": stopping_reason,
         "budget": budgets,
@@ -417,7 +441,6 @@ def _initial_plan(root: Path, files: list[dict[str, Any]], selected: set[str], a
         if ("pwn" in categories and path.lower().endswith((".c", ".h", ".cpp", ".cc", ".rs"))) or item["format"] in {"elf", "pe_or_dos"}:
             applicable.append(("pwn.file", "source or executable is eligible for static pwn triage"))
         if "web" in categories: applicable.append(("web.file", "web source or response indicators are present"))
-        if "crypto" in categories: applicable.append(("crypto.text", "text/cipher artifact is eligible for bounded cryptanalysis"))
         if categories == {"misc"}: applicable.append(("misc.file", "no more specific specialist category matched"))
         for operation, rationale in applicable:
             engine = "crypto" if operation == "crypto.text" else operation.split(".", 1)[0]
@@ -435,7 +458,49 @@ def _initial_plan(root: Path, files: list[dict[str, Any]], selected: set[str], a
                 action["requires_operation"] = "reverse_engineering.file"
                 action["requires_source_file"] = path
             actions.append(action)
+    crypto_inputs = [item for item in files if item["size"] <= 256 * 1024 and
+        ("crypto" in item["categories"] or Path(item["path"]).suffix.lower() in
+         {".txt", ".json", ".rsa", ".cipher", ".enc", ".bin", ".dat", ".py", ".js", ".c", ".cc", ".cpp", ".java", ".rs"})]
+    if "crypto" in selected and crypto_inputs:
+        crypto_inputs = sorted(crypto_inputs, key=lambda row: (row["path"], row["sha256"]))[:64]
+        anchor = crypto_inputs[0]
+        combined = hashlib.sha256("|".join(item["sha256"] for item in crypto_inputs).encode()).hexdigest()
+        actions.append(_make_action(anchor, "crypto.plan", {"filenames": [item["path"] for item in crypto_inputs]},
+            "Inspect the bounded artifact set and rank only evidence-supported cryptographic strategies",
+            combined, priority=89, evidence_files=[item["path"] for item in crypto_inputs]))
     return sorted(actions, key=lambda action: (-action["priority"], action["source_file"], action["operation"]))
+
+
+def _crypto_strategy_actions(action: dict[str, Any], result: Any, files: list[dict[str, Any]],
+                             selected: set[str], budgets: dict[str, int],
+                             queued: set[tuple[str, str, str]], visited: set[tuple[str, str, str]]) -> list[dict[str, Any]]:
+    if not isinstance(result, dict) or not isinstance(result.get("recommendations"), list):
+        return []
+    by_path = {row["path"]: row for row in files}
+    output = []
+    for item in result["recommendations"][:4]:
+        if not isinstance(item, dict): continue
+        operation, parameters = item.get("operation"), item.get("parameters")
+        if operation not in REGISTERED_STEP_OPERATIONS or not str(operation).startswith("crypto.") or not isinstance(parameters, dict):
+            continue
+        source = parameters.get("source_file", action["source_file"])
+        if not isinstance(source, str) or source not in by_path:
+            continue
+        engine = str(operation).split(".", 1)[0]
+        if engine not in selected: continue
+        digest = str(item.get("input_fingerprint", ""))
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            digest = hashlib.sha256(json.dumps(parameters, sort_keys=True, default=str).encode()).hexdigest()
+        candidate = _make_action(by_path[source], operation, parameters,
+            str(item.get("rationale", "Crypto evidence planner recommendation")), digest,
+            priority=int(float(item.get("evidence_score", .5)) * 100),
+            handoff_from="crypto_planner", requires_operation_id=action.get("operation_id"),
+            strategy_evidence_files=item.get("evidence_files", [source]),
+            strategy_fingerprint=digest)
+        key = _action_key(candidate)
+        if key in queued or key in visited or any(_action_key(row) == key for row in output): continue
+        output.append(candidate)
+    return output
 
 
 def _read_text(path: Path) -> str:

@@ -12,7 +12,7 @@ from .scoring import score_plaintext
 from .xor import analyze_repeating_key_xor, rank_single_byte_xor
 
 
-_FLAG = re.compile(r"(?i)(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_-]{1,31}\{[!-~]{1,256}\}")
+_FLAG = re.compile(r"(?i)(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_-]{1,31}\{[^{}\"'<>\\s]{1,256}\}")
 
 
 def analyze_crypto_pipeline(text: str, source_file: str = "input", max_depth: int = 4,
@@ -60,19 +60,37 @@ def analyze_crypto_pipeline(text: str, source_file: str = "input", max_depth: in
                 _extract_flags(raw, source_file, "single_byte_xor", candidate["parameters"], candidate["score"]["score"], candidate_flags)
 
     if specific_cipher in (None, "caesar", "affine", "vigenere", "substitution"):
-        alpha_count = sum(char.isascii() and char.isalpha() for char in text)
-        requested = [specific_cipher] if specific_cipher else ["caesar", "affine"] + (["vigenere"] if alpha_count >= 24 else []) + (["substitution"] if alpha_count >= 40 else [])
-        for cipher in requested:
-            if cipher == "substitution":
-                result = analyze_classical(text, cipher)
-            else:
-                result = analyze_classical(text, cipher)
-            for finding in result.get("findings", []):
-                finding["source_file"] = source_file
-                findings.append(finding)
-            for item in result.get("candidates", []):
-                plaintext = item.get("plaintext", "")
-                candidates.append({"algorithm": result.get("cipher_family", cipher), "input_artifact": source_file, "transformation": [cipher], "parameters": {key: value for key, value in item.items() if key not in {"plaintext", "score"}}, "score": item.get("score", score_plaintext(plaintext)), "candidate_plaintext": plaintext[:4096], "verification_status": "unverified"})
+        # Apply classical ranking to alphabetic transformation nodes as well as
+        # the original input (e.g. Base64(Caesar(plaintext))). This is evidence
+        # gated: binary and short incidental text nodes are ignored.
+        classical_sources = [("raw_text", text, [])]
+        classical_sources.extend(("/".join(node["path"]), node["payload"].decode("utf-8", "replace"), node["path"])
+                                 for node in nodes if node["size"] <= 65536)
+        seen_classical: set[bytes] = set()
+        for source_name, source_text, source_chain in classical_sources:
+            fingerprint = source_text.encode("utf-8", "replace")
+            if fingerprint in seen_classical:
+                continue
+            seen_classical.add(fingerprint)
+            alpha_count = sum(char.isascii() and char.isalpha() for char in source_text)
+            alpha_ratio = alpha_count / max(1, len(source_text))
+            if alpha_count < 16 or alpha_ratio < 0.72:
+                continue
+            requested = [specific_cipher] if specific_cipher else ["caesar", "affine"] + (["vigenere"] if alpha_count >= 24 else []) + (["substitution"] if alpha_count >= 40 else [])
+            for cipher in requested:
+                result = analyze_classical(source_text, cipher, source_file=source_file)
+                for finding in result.get("findings", []):
+                    finding["source_file"] = source_file
+                    finding["input_encoding"] = source_name
+                    finding["transformation_prefix"] = source_chain
+                    findings.append(finding)
+                for item in result.get("candidates", []):
+                    plaintext = item.get("plaintext", "")
+                    candidates.append({"algorithm": result.get("cipher_family", cipher), "input_artifact": source_file,
+                        "transformation": list(source_chain) + [cipher],
+                        "parameters": {key: value for key, value in item.items() if key not in {"plaintext", "score"}},
+                        "score": item.get("score", score_plaintext(plaintext)), "candidate_plaintext": plaintext[:4096],
+                        "verification_status": "unverified"})
 
     if specific_cipher in (None, "repeating_key_xor") and len(text) >= 48:
         try:

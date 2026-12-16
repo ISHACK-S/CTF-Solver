@@ -122,6 +122,21 @@ def inspect_crypto_workspace(workspace: Path, filenames: object) -> dict[str, An
                             .58, {"text": text[:65536], "cipher": "substitution", "max_key_length": 16})
 
     # Parse RSA inputs from any JSON document, not from its filename.
+    # A separate plaintext crib is strong enough evidence for a targeted
+    # repeating-key XOR attempt; do not launch key-length search on every blob.
+    cipher_artifacts = [item for item in artifacts if Path(item["path"]).suffix.lower() in {".bin", ".enc", ".cipher", ".dat"}]
+    crib_artifacts = [item for item in artifacts if Path(item["path"]).suffix.lower() in {".crib", ".known", ".hint"}]
+    for ciphertext in cipher_artifacts:
+        for crib in crib_artifacts:
+            if crib["path"] == ciphertext["path"] or not crib["data"] or len(crib["data"]) > len(ciphertext["data"]):
+                continue
+            recommend("crypto.xor.repeating", ciphertext,
+                "A separate plaintext crib is paired with ciphertext; derive a repeating-key XOR key only where crib bytes determine it consistently",
+                .97, {"ciphertext_hex": ciphertext["data"].hex(), "known_plaintext_hex": crib["data"].hex(),
+                      "mode": "text", "max_key_length": min(40, max(2, len(crib["data"]))),
+                      "candidate_key_lengths": min(12, max(1, len(crib["data"]) - 1)),
+                      "source_file": ciphertext["path"]}, [ciphertext["path"], crib["path"]])
+
     for artifact, document in parsed_json:
         records = document.get("records") if isinstance(document.get("records"), list) else None
         if records is None and {"n", "e"} <= document.keys():

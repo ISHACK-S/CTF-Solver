@@ -659,11 +659,13 @@ def setup_mcp_server(kali_client: KaliToolsClient) -> FastMCP:
                               engines: list[str] | None = None,
                               budgets: Dict[str, int] | None = None,
                               investigation_id: str | None = None,
-                              target_url: str | None = None) -> Dict[str, Any]:
-        """Run bounded evidence-driven analysis; with target_url, autonomously investigate only after authorize_ctf_target grants browser and HTTP scope. Pass an investigation UUID to allow cancellation. No challenge binaries or checkers are executed."""
+                              target_url: str | None = None,
+                              candidate_verifier_sha256: str | None = None) -> Dict[str, Any]:
+        """Run bounded evidence-driven analysis. An optional trusted SHA-256 digest can independently verify an exact recovered candidate without executing challenge code. With target_url, only investigate after authorize_ctf_target grants scope. No challenge binaries or checkers are executed."""
         return kali_client.run_analysis(session_id, "analysis.investigate", {
             "filenames": filenames, "engines": engines, "budgets": budgets,
             "investigation_id": investigation_id, "target_url": target_url,
+            "candidate_verifier_sha256": candidate_verifier_sha256,
         })
 
     @mcp.tool()
