@@ -17,7 +17,7 @@ from .orchestrator import ENGINES, classify_file
 REGISTERED_STEP_OPERATIONS = {
     "crypto.text", "crypto.plan", "crypto.pipeline", "crypto.classical", "crypto.rsa",
     "crypto.xor.repeating", "crypto.prng", "crypto.modern.inspect", "crypto.source.inspect",
-    "crypto.hash.identify_verify", "forensics.file", "reverse_engineering.file",
+    "crypto.hash.identify_verify", "forensics.file", "forensics.hid.compare", "reverse_engineering.file",
     "reverse_engineering.disassemble", "reverse_engineering.native_tools", "pwn.file", "web.file", "misc.file",
 }
 DEFAULT_BUDGETS = {
@@ -242,6 +242,8 @@ def run_investigation(workspace: Path, parameters: dict[str, Any], execute: Any,
             "success": step_success, "finding_count": len(enriched),
             "output_truncated": bool(result.get("output_truncated")) if isinstance(result, dict) else False,
             "handoff_from": action.get("handoff_from"), "hypothesis_id": hypothesis["hypothesis_id"],
+            "strategy_evidence_files": action.get("strategy_evidence_files", [action["source_file"]]),
+            "strategy_fingerprint": action.get("strategy_fingerprint"),
             "requires_operation_id": action.get("requires_operation_id"),
             "handoff_evidence_id": action.get("handoff_evidence_id"),
         })
@@ -269,7 +271,13 @@ def run_investigation(workspace: Path, parameters: dict[str, Any], execute: Any,
                 continue
             queued.add(handoff_key)
             _propose_hypothesis(hypotheses, handoff, handoff["rationale"])
-            queue.insert(0, handoff)
+            # Preserve evidence ranking: repeated insert(0, ...) reversed
+            # planner priority and could run a weaker, slower fallback first.
+            queue.append(handoff)
+        if handoffs:
+            pending_handoffs = [item for item in queue if item.get("handoff_from")]
+            other_pending = [item for item in queue if not item.get("handoff_from")]
+            queue = pending_handoffs + other_pending
 
     live_web: dict[str, Any] | None = None
     live_candidate: dict[str, Any] | None = None
@@ -321,20 +329,20 @@ def run_investigation(workspace: Path, parameters: dict[str, Any], execute: Any,
 
     _mark_independent_candidates(candidates, trace)
     verifier_used = False
-    if candidate_verifier_sha256 is not None:
-        expected_digest = candidate_verifier_sha256.lower()
-        for candidate in candidates.values():
+    expected_digest = candidate_verifier_sha256.lower() if candidate_verifier_sha256 is not None else None
+    for candidate in candidates.values():
+        if expected_digest is not None:
             actual_digest = hashlib.sha256(candidate["value"].encode("utf-8")).hexdigest()
             if actual_digest == expected_digest:
-                candidate["challenge_checker_verified"] = True
+                candidate["challenge_verifier_verified"] = True
                 candidate["verification_status"] = "challenge-verified"
                 candidate["status"] = "challenge-verified"
                 candidate["verification_evidence"] = {"method": "caller_supplied_sha256", "candidate_sha256": actual_digest}
                 verifier_used = True
-            candidate["lifecycle"] = ["discovered"] + (["decoded"] if candidate.get("evidence_sources") else [])
-            if candidate.get("flag_format_status") == "valid": candidate["lifecycle"].append("structurally_validated")
-            if candidate.get("independently_reproduced"): candidate["lifecycle"].append("independently_reproduced")
-            if candidate.get("challenge_checker_verified"): candidate["lifecycle"].append("challenge-verified")
+        candidate["lifecycle"] = ["discovered"] + (["decoded"] if candidate.get("evidence_sources") else [])
+        if candidate.get("flag_format_status") == "valid": candidate["lifecycle"].append("structurally_validated")
+        if candidate.get("independently_reproduced"): candidate["lifecycle"].append("independently_reproduced")
+        if candidate.get("challenge_verifier_verified"): candidate["lifecycle"].append("challenge-verified")
     candidate_flags = list(candidates.values()) + ([live_candidate] if live_candidate else [])
     from ..checkers import discover_checkers
     checker_candidates = discover_checkers(root, [item["path"] for item in files])
@@ -458,9 +466,21 @@ def _initial_plan(root: Path, files: list[dict[str, Any]], selected: set[str], a
                 action["requires_operation"] = "reverse_engineering.file"
                 action["requires_source_file"] = path
             actions.append(action)
+    if "forensics" in selected:
+        captures = [item for item in files if Path(item["path"]).suffix.lower() in {".pcap", ".pcapng"}]
+        if len(captures) == 2:
+            captures.sort(key=lambda row: row["path"].lower())
+            player = next((row for row in captures if "player" in row["path"].lower()), captures[0])
+            reference = next((row for row in captures if row is not player and "reference" in row["path"].lower()),
+                             next(row for row in captures if row is not player))
+            actions.append(_make_action(player, "forensics.hid.compare",
+                {"player_filename": player["path"], "reference_filename": reference["path"]},
+                "Exactly two authorized capture artifacts are available for a bounded USB HID differential comparison",
+                hashlib.sha256((player["sha256"] + reference["sha256"]).encode()).hexdigest(),
+                priority=88, evidence_files=[player["path"], reference["path"]]))
     crypto_inputs = [item for item in files if item["size"] <= 256 * 1024 and
         ("crypto" in item["categories"] or Path(item["path"]).suffix.lower() in
-         {".txt", ".json", ".rsa", ".cipher", ".enc", ".bin", ".dat", ".py", ".js", ".c", ".cc", ".cpp", ".java", ".rs"})]
+         {".txt", ".json", ".rsa", ".cipher", ".enc", ".bin", ".dat", ".crib", ".known", ".hint", ".py", ".js", ".c", ".cc", ".cpp", ".java", ".rs"})]
     if "crypto" in selected and crypto_inputs:
         crypto_inputs = sorted(crypto_inputs, key=lambda row: (row["path"], row["sha256"]))[:64]
         anchor = crypto_inputs[0]
@@ -535,7 +555,10 @@ def _handoff_actions(action: dict[str, Any], findings: list[dict[str, Any]], fil
     for finding in findings:
         for value in _leaf_strings(finding.get("evidence", {})):
             for candidate in _ENCODED.findall(value):
-                candidate = candidate.strip("=_-")
+                # Preserve Base64 padding and URL-safe alphabet characters; the
+                # previous strip() removed valid '=' padding and broke decoding.
+                if re.fullmatch(r"(?i)(?:[0-9a-f]{32}|[0-9a-f]{40}|[0-9a-f]{64}|[0-9a-f]{96}|[0-9a-f]{128})", candidate):
+                    continue
                 if len(candidate) < 16 or candidate in seen_values:
                     continue
                 encoded = candidate.encode("utf-8")

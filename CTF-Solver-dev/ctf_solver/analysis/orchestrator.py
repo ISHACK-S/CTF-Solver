@@ -19,7 +19,7 @@ def classify_file(path:Path, relative:str)->dict[str,Any]:
  with path.open("rb") as f: head=f.read(8192)
  categories=set(); suffix=path.suffix.lower()
  if any(x in head for x in (b"\x7fELF",b"MZ")) or suffix in (".exe",".dll",".so",".elf",".o",".apk"): categories.add("reverse_engineering")
- if head.startswith((b"PK\x03\x04",b"\x89PNG\r\n\x1a\n",b"\xff\xd8\xff",b"%PDF-",b"SQLite format 3\x00")) or suffix in (".pcap",".pcapng",".png",".jpg",".jpeg",".zip",".pdf",".docx",".dmp",".dd"):categories.add("forensics")
+ if head.startswith((b"PK\x03\x04",b"\x89PNG\r\n\x1a\n",b"\xff\xd8\xff",b"%PDF-",b"SQLite format 3\x00",b"\x1f\x8b",b"BZh",b"\xfd7zXZ\x00",b"GIF87a",b"GIF89a",b"BM")) or suffix in (".pcap",".pcapng",".png",".jpg",".jpeg",".gif",".bmp",".tif",".tiff",".zip",".tar",".gz",".bz2",".xz",".pdf",".docx",".dmp",".dd"):categories.add("forensics")
  if suffix in (".c",".h",".cpp",".cc",".rs") or (b"#include" in head and any(token in head for token in (b"gets(",b"strcpy(",b"printf("))):categories.add("pwn")
  if suffix in (".html",".htm",".js",".php",".py",".sql",".json") and any(token in head.lower() for token in (b"<html",b"<form",b"request",b"http",b"jwt",b"password",b"token")):categories.add("web")
  if suffix in (".txt",".cipher",".enc"):

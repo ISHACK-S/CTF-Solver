@@ -61,7 +61,7 @@ def analyze_lcg_xor(trace: object, ciphertext: bytes, source_file: str = "cipher
         "parameters": params, "candidate_plaintext": preview, "plaintext_hex": plaintext[:4096].hex(),
         "score": confidence, "verification_status": "unverified", "independently_reproduced": reproduced and reencrypted == ciphertext}
     return {"success": reproduced and reencrypted == ciphertext, "status": "analyzed" if reproduced else "inconsistent_trace",
-        "engine": "crypto", "cipher_family": "lcg_xor", "findings": [finding.to_dict()],
+        "engine": "crypto", "cipher_family": "lcg_xor", "findings": [finding],
         "candidates": [candidate], "candidate_flags": flags, "verification_status": "unverified",
         "reproduction": {"state_transition_verified": reproduced, "reencryption_matches": reencrypted == ciphertext,
                          "plaintext_sha256": digest}}

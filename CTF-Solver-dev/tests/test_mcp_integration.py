@@ -370,6 +370,189 @@ class McpRuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
         finally:
             target.shutdown(); target.server_close(); thread.join(timeout=2)
 
+    async def test_phase19_six_synthetic_crypto_investigations_over_mcp(self):
+        """Exercise planner -> typed operations -> verifier over the actual MCP runtime."""
+        def xor(data, key):
+            return bytes(value ^ key[index % len(key)] for index, value in enumerate(data))
+
+        cases = []
+        flag = "CTF{layered_xor}"
+        cases.append(("layered-xor", {"encoded.txt": base64.b64encode(xor(flag.encode(), b"K")).decode()}, flag,
+                      ["encoded.txt"]))
+
+        flag = "CTF{repeat_crib}"
+        plaintext = ("The known clue starts this longer synthetic note. " * 3 + flag +
+                     " and the repeated key should reproduce every byte of this evidence.").encode()
+        ciphertext = xor(plaintext, b"ICE!")
+        cases.append(("repeat-crib", {"payload.cipher": ciphertext, "opening.crib": plaintext[:4]}, flag,
+                      ["payload.cipher", "opening.crib"]))
+
+        flag = "CTF{s}"
+        message = int.from_bytes(flag.encode(), "big")
+        p, q, r = 1000000007, 1000000009, 1000000033
+        records = [{"n": p*q, "e": 65537, "c": pow(message, 65537, p*q)},
+                   {"n": p*r, "e": 65537, "c": pow(message, 65537, p*r)}]
+        cases.append(("shared-prime", {"rsa.json": json.dumps({"records": records})}, flag, ["rsa.json"]))
+
+        flag = "CTF{x}"
+        message = int.from_bytes(flag.encode(), "big")
+        n = ((2**89 - 1) * (2**107 - 1))
+        self.assertLess(message ** 3, n)
+        cases.append(("low-exponent", {"rsa.json": json.dumps({"n": n, "e": 3, "c": message**3})}, flag, ["rsa.json"]))
+
+        flag = "CTF{caesar_layered}"
+        plain_text = "the secret clue is " + flag + " and the evidence is a synthetic report with enough ordinary words"
+        shifted = "".join(chr((ord(ch)-97+7)%26+97) if ch.islower() else chr((ord(ch)-65+7)%26+65) if ch.isupper() else ch for ch in plain_text)
+        cases.append(("layered-caesar", {"cipher.txt": base64.b64encode(shifted.encode()).decode()}, flag, ["cipher.txt"]))
+
+        flag = "CTF{lcg_stream}"
+        modulus, multiplier, increment, state = 256, 37, 19, 71
+        states = []
+        for _ in range(8):
+            states.append(state); state = (multiplier * state + increment) % modulus
+        stream = list(states)
+        while len(stream) < len(flag):
+            stream.append((multiplier * stream[-1] + increment) % modulus)
+        encrypted = bytes(byte ^ (stream[index] & 0xff) for index, byte in enumerate(flag.encode()))
+        cases.append(("lcg-pair", {"trace.json": json.dumps({"type":"lcg_trace", "modulus":modulus, "states":states}),
+                                    "message.bin": encrypted}, flag, ["trace.json", "message.bin"]))
+
+        async with create_connected_server_and_client_session(self.mcp_server) as client:
+            await client.initialize()
+            discovered = {tool.name for tool in (await client.list_tools()).tools}
+            self.assertIn("run_ctf_investigation", discovered)
+            session = _tool_json(await client.call_tool("create_analysis_session", {}))
+            session_id = session["session_id"]
+            for label, artifacts, expected_flag, selected_files in cases:
+                for filename, content in artifacts.items():
+                    raw = content if isinstance(content, bytes) else content.encode()
+                    uploaded = _tool_json(await client.call_tool("upload_binary", {
+                        "session_id": session_id, "filename": f"{label}/{filename}",
+                        "content_base64": base64.b64encode(raw).decode(), "executable": False,
+                    }))
+                    self.assertTrue(uploaded["success"], uploaded)
+                result = _tool_json(await client.call_tool("run_ctf_investigation", {
+                    "session_id": session_id,
+                    "filenames": [f"{label}/{name}" for name in selected_files],
+                    "engines": ["crypto"],
+                    "candidate_verifier_sha256": hashlib.sha256(expected_flag.encode()).hexdigest(),
+                    "budgets": {"max_iterations": 8, "max_execution_seconds": 30},
+                }))
+                self.assertTrue(result["success"], (label, result))
+                self.assertEqual("challenge-verified", result["verification_status"], (label, result))
+                verified = [row for row in result["candidate_flags"]
+                            if row["value"] == expected_flag and row["challenge_verifier_verified"]]
+                self.assertTrue(verified, (label, result["candidate_flags"], result["operations_performed"]))
+                self.assertTrue(result["operations_performed"], label)
+                if label in {"repeat-crib", "lcg-pair"}:
+                    self.assertTrue(any(len(step.get("strategy_evidence_files", [])) >= 2
+                                        for step in result["operations_performed"]), (label, result["operations_performed"]))
+
+    async def test_phase20_six_synthetic_forensics_investigations_over_mcp(self):
+        def zip_bytes(rows):
+            output = io.BytesIO()
+            with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
+                for name, value in rows: archive.writestr(name, value)
+            return output.getvalue()
+
+        def jpeg_with_comment(comment, trailer=b""):
+            encoded = b"ASCII\x00\x00\x00" + comment.encode()
+            tiff = bytearray(b"II*\x00\x08\x00\x00\x00")
+            tiff += struct.pack("<H", 1) + struct.pack("<HHII", 0x9286, 7, len(encoded), 26) + b"\x00\x00\x00\x00" + encoded
+            app = b"Exif\x00\x00" + bytes(tiff)
+            segment = b"\xff\xe1" + struct.pack(">H", len(app) + 2) + app
+            return b"\xff\xd8" + segment + b"\xff\xd9" + trailer
+
+        def pcap_http(request):
+            import ipaddress
+            ethernet = bytes.fromhex("00112233445566778899aabb0800")
+            tcp = struct.pack(">HHIIBBHHH", 12345, 80, 1, 0, 0x50, 0x18, 4096, 0, 0) + request
+            ip = bytearray(20); ip[0] = 0x45
+            struct.pack_into(">H", ip, 2, len(ip) + len(tcp)); ip[8], ip[9] = 64, 6
+            ip[12:16] = ipaddress.ip_address("192.0.2.10").packed
+            ip[16:20] = ipaddress.ip_address("192.0.2.20").packed
+            packet = ethernet + bytes(ip) + tcp
+            return bytes.fromhex("d4c3b2a1020004000000000000000000ffff000001000000") + struct.pack("<IIII", 1, 0, len(packet), len(packet)) + packet
+
+        def hid_capture(values):
+            def block(kind, body):
+                length = 12 + len(body); padding = b"\x00" * ((-length) % 4); length += len(padding)
+                return struct.pack("<II", kind, length) + body + padding + struct.pack("<I", length)
+            result = block(0x0A0D0D0A, bytes.fromhex("4d3c2b1a01000000ffffffffffffffff"))
+            result += block(1, struct.pack("<HHI", 249, 0, 65535))
+            for index, value in enumerate(values):
+                packet = bytearray(36); struct.pack_into("<H", packet, 0, 28)
+                struct.pack_into("<H", packet, 14, 9); packet[16] = 1
+                struct.pack_into("<H", packet, 19, 3); packet[21] = 0x81; packet[30] = value
+                result += block(6, struct.pack("<IIIII", 0, 0, index, len(packet), len(packet)) + packet)
+            return result
+
+        cases = []
+        flag = "CTF{png_chunk_evidence}"
+        png = bytearray(_png_with_metadata(flag)); png[-8] ^= 1
+        cases.append(("png-chunks", {"odd.png": bytes(png)}, flag, ["odd.png"], ["forensics"]))
+
+        flag = "CTF{jpeg_exif_trailer}"
+        cases.append(("jpeg-trailer", {"photo.jpg": jpeg_with_comment(flag, b"PK\x03\x04synthetic-appended-bytes")}, flag,
+                      ["photo.jpg"], ["forensics"]))
+
+        flag = "CTF{nested_zip_fixture}"
+        outer_zip = zip_bytes([("inner.zip", zip_bytes([("notes/message.txt", base64.b64encode(flag.encode()).decode())]))])
+        cases.append(("nested-zip", {"archive.zip": outer_zip}, flag, ["__intake__"], ["crypto", "forensics"]))
+
+        flag = "CTF{http_forensics_handoff}"
+        token = base64.b64encode(flag.encode()).decode()
+        request = f"POST /login HTTP/1.1\r\nHost: challenge.invalid\r\nAuthorization: Basic {token}\r\nContent-Length: 0\r\n\r\n".encode()
+        cases.append(("http-pcap", {"traffic.pcap": pcap_http(request)}, flag, ["traffic.pcap"], ["forensics", "crypto"]))
+
+        flag = "CTF{hid_differential_fixture}"
+        cases.append(("hid-differential", {"player.pcapng": hid_capture(flag.encode()),
+            "reference.pcapng": hid_capture(bytes(len(flag)))}, flag,
+            ["player.pcapng", "reference.pcapng"], ["forensics"]))
+
+        flag = "CTF{forensics_crypto_handoff}"
+        xor_value = bytes(value ^ ord("Q") for value in flag.encode())
+        encoded_payload = base64.b64encode(xor_value).decode()
+        cases.append(("encrypted-image-metadata", {"carrier.png": _png_with_metadata(encoded_payload)}, flag,
+            ["carrier.png"], ["forensics", "crypto"]))
+
+        async with create_connected_server_and_client_session(self.mcp_server) as client:
+            await client.initialize()
+            session_id = _tool_json(await client.call_tool("create_analysis_session", {}))["session_id"]
+            for label, artifacts, expected_flag, selected_files, engines in cases:
+                if selected_files == ["__intake__"]:
+                    intake = _tool_json(await client.call_tool("intake_challenge_archive", {
+                        "session_id": session_id, "filename": f"{label}.zip",
+                        "content_base64": base64.b64encode(artifacts["archive.zip"]).decode(),
+                    }))
+                    self.assertTrue(intake["success"], (label, intake))
+                    extracted = [row["path"] for row in intake["report"]["files"] if row["path"].endswith("message.txt")]
+                    self.assertTrue(extracted, intake["report"])
+                    selected_files = [f"{label}_extracted/{extracted[0]}"]
+                    self.assertTrue(any("inner.zip" in name for name in selected_files))
+                else:
+                    for filename, content in artifacts.items():
+                        uploaded = _tool_json(await client.call_tool("upload_binary", {
+                            "session_id": session_id, "filename": f"{label}/{filename}",
+                            "content_base64": base64.b64encode(content).decode(), "executable": False,
+                        }))
+                        self.assertTrue(uploaded["success"], uploaded)
+                    selected_files = [f"{label}/{name}" for name in selected_files]
+                result = _tool_json(await client.call_tool("run_ctf_investigation", {
+                    "session_id": session_id, "filenames": selected_files, "engines": engines,
+                    "candidate_verifier_sha256": hashlib.sha256(expected_flag.encode()).hexdigest(),
+                    "budgets": {"max_iterations": 12, "max_execution_seconds": 45},
+                }))
+                self.assertTrue(result["success"], (label, result))
+                self.assertEqual("challenge-verified", result["verification_status"], (label, result))
+                self.assertTrue(any(row["value"] == expected_flag and row.get("challenge_verifier_verified")
+                                    for row in result["candidate_flags"]), (label, result["candidate_flags"], result["operations_performed"]))
+                if label in {"http-pcap", "encrypted-image-metadata"}:
+                    self.assertTrue(any(item.get("handoff_from") == "forensics" for item in result["operations_performed"]),
+                                    (label, result["operations_performed"]))
+                if label == "hid-differential":
+                    self.assertTrue(any(item["operation"] == "forensics.hid.compare" for item in result["operations_performed"]))
+
 
 def _tool_json(result):
     if result.structuredContent:

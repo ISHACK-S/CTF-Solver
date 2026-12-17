@@ -12,7 +12,7 @@ from .scoring import score_plaintext
 from .xor import analyze_repeating_key_xor, rank_single_byte_xor
 
 
-_FLAG = re.compile(r"(?i)(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_-]{1,31}\{[^{}\"'<>\\s]{1,256}\}")
+_FLAG = re.compile(r"(?i)(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_-]{1,31}\{[^{}\"'<>\s]{1,256}\}")
 
 
 def analyze_crypto_pipeline(text: str, source_file: str = "input", max_depth: int = 4,

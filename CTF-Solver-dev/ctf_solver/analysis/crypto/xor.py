@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import re
 from typing import Any
 
 from .scoring import english_byte_score, score_plaintext
@@ -54,6 +55,7 @@ def analyze_repeating_key_xor(data: bytes, max_key_length: int = 40, candidate_k
         lengths = sorted(lengths, key=lambda item: (item["key_length"] > len(crib), item["normalized_hamming_distance"], item["key_length"]))
     lengths = lengths[:candidate_key_lengths]
     candidates = []
+    flag_candidates = []
     for item in lengths:
         size = item["key_length"]
         if known_plaintext is not None:
@@ -80,13 +82,17 @@ def analyze_repeating_key_xor(data: bytes, max_key_length: int = 40, candidate_k
         candidate = {"key_length": len(canonical), "estimated_key_length": size, "key_hex": canonical.hex(), "key_base64": base64.b64encode(canonical).decode("ascii"), "normalized_hamming_distance": item["normalized_hamming_distance"], "score": score, "plaintext_preview": _preview(plaintext), "plaintext_hex": plaintext[:4096].hex(), "plaintext_base64": base64.b64encode(plaintext[:4096]).decode("ascii"), "verified": False, "input_artifact": source_file}
         if not any(existing["plaintext_hex"] == candidate["plaintext_hex"] for existing in candidates):
             candidates.append(candidate)
+            for match in re.findall(r"(?i)(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_-]{1,31}\{[^{}\"'<>\s]{1,256}\}", plaintext.decode("utf-8", errors="replace")):
+                flag_candidates.append({"value": match, "source_file": source_file,
+                    "analysis_method": "repeating_xor_column_frequency", "confidence": score["score"],
+                    "verified": False})
     candidates.sort(key=lambda item: (-item["score"]["score"], item["normalized_hamming_distance"], item["estimated_key_length"]))
     findings = []
     if lengths:
         findings.append({"description": "Estimated repeating-XOR key lengths using normalized adjacent-block Hamming distance", "evidence": {"ranked_key_lengths": lengths}, "source_file": source_file, "analysis_method": "repeating_xor_hamming_distance", "algorithm": "repeating_key_xor", "input_artifact": source_file, "transformation": ["key_length_estimation"], "parameters": {"max_key_length": max_key_length}, "candidate_plaintext": None, "verification_status": "unverified", "confidence": 0.5, "suggested_next_step": "Compare plaintext scores across candidate key lengths and verify with a known crib"})
     if candidates:
         findings.append({"description": "Recovered repeating-XOR key candidates by transposed single-byte column analysis", "evidence": {"candidates": candidates}, "source_file": source_file, "analysis_method": "repeating_xor_column_frequency", "algorithm": "repeating_key_xor", "input_artifact": source_file, "transformation": ["column_transposition", "single_byte_xor"], "parameters": {"mode": mode, "candidate_key_lengths": [item["key_length"] for item in lengths]}, "candidate_plaintext": candidates[0]["plaintext_preview"], "verification_status": "unverified", "confidence": candidates[0]["score"]["score"] if mode == "text" else 1.0, "suggested_next_step": "Independently verify the recovered key against the ciphertext and challenge context"})
-    return {"success": bool(candidates), "status": "analyzed" if candidates else "insufficient_evidence", "engine": "crypto", "cipher_family": "repeating_key_xor", "input_artifact": source_file, "findings": findings, "ranked_key_lengths": lengths, "candidates": candidates, "candidate_flags": [], "verification_status": "unverified"}
+    return {"success": bool(candidates), "status": "analyzed" if candidates else "insufficient_evidence", "engine": "crypto", "cipher_family": "repeating_key_xor", "input_artifact": source_file, "findings": findings, "ranked_key_lengths": lengths, "candidates": candidates, "candidate_flags": flag_candidates, "verification_status": "unverified"}
 
 
 def _best_column_key(column: bytes) -> int:

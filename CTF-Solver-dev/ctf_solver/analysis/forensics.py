@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import io
+import bz2
+import lzma
 import re
+import stat
 import struct
+import tarfile
 import zipfile
 import zlib
 from collections import Counter
@@ -31,6 +35,7 @@ def analyze_forensics(path: str | Path, source_name: str | None = None) -> dict[
         chunks = _png_chunks(data)
         if chunks:
             findings.append(make_finding("Parsed PNG chunk structure and CRCs", {"chunks": chunks[:500], "count": len(chunks)}, name, "png_chunk_inventory", 0.95, "Inspect ancillary chunks and any trailing bytes for hidden content").to_dict())
+            _png_anomalies(data, chunks, name, findings)
     if data.startswith(b"\xff\xd8"):
         eoi = data.rfind(b"\xff\xd9")
         if eoi >= 0 and eoi + 2 < len(data):
@@ -41,6 +46,20 @@ def analyze_forensics(path: str | Path, source_name: str | None = None) -> dict[
     embedded = _embedded(data)
     if embedded:
         findings.append(make_finding("Found embedded file signatures", {"offsets": embedded}, name, "embedded_signature_scan", 0.8, "Inspect the listed offsets as possible embedded payloads").to_dict())
+    archive = _archive_inventory(data, file_type)
+    if archive is not None:
+        findings.append(make_finding("Inspected archive metadata without extracting entries", archive, name,
+            "archive_metadata_inventory", .92 if archive.get("valid") else .55,
+            "Use the bounded ZIP intake path for supported ZIP extraction; TAR and compressed streams are inventory-only here").to_dict())
+    if file_type == "PDF":
+        pdf = _pdf_inventory(data)
+        findings.append(make_finding("Inspected PDF metadata and embedded-object indicators", pdf, name,
+            "pdf_structure_inventory", .82, "Validate object references with a dedicated PDF parser before extracting embedded content").to_dict())
+    if file_type in {"BMP", "GIF"}:
+        image = _raster_header_inventory(data, file_type)
+        findings.append(make_finding(f"Inspected {file_type} dimensions and structure", image, name,
+            f"{file_type.lower()}_structure_inventory", .9 if image.get("valid") else .55,
+            "Dimension and structural indicators do not decode pixels or recover steganographic content").to_dict())
     pcap = _pcap(data, file_type)
     if pcap:
         findings.append(make_finding("Summarized captured network protocols", pcap["summary"], name, "pcap_record_summary", 0.85, "Select a network protocol parser for relevant packets").to_dict())
@@ -51,6 +70,19 @@ def analyze_forensics(path: str | Path, source_name: str | None = None) -> dict[
             findings.append(make_finding("Found readable HTTP data in the challenge capture", {"messages": pcap["http"]}, name, "pcap_http_payload_scan", 0.7, "Validate any credential-like values in challenge context").to_dict())
         if pcap.get("tcp_streams"):
             findings.append(make_finding("Built best-effort sequence-ordered TCP payload streams", {"streams": pcap["tcp_streams"][:100], "reassembly_scope": "bounded payload ordering and overlap trimming; not a complete TCP implementation", "limitations": ["TCP sequence wrap, missing-segment gap recovery, and full retransmission semantics are not implemented"]}, name, "pcap_tcp_best_effort_stream_ordering", 0.75, "Validate stream completeness and protocol boundaries before interpreting reconstructed content").to_dict())
+            if pcap.get("stream_quality"):
+                findings.append(make_finding("Recorded TCP gaps and overlaps observed during best-effort reconstruction",
+                    {"streams": pcap["stream_quality"][:100], "sequence_wrap_handled": False}, name,
+                    "pcap_tcp_sequence_quality", .88,
+                    "Streams with gaps or overlaps may be incomplete; inspect with TShark when available").to_dict())
+        if pcap.get("dns"):
+            findings.append(make_finding("Extracted bounded DNS questions and response indicators",
+                {"messages": pcap["dns"][:1000]}, name, "pcap_dns_question_inventory", .82,
+                "DNS names and answers are capture evidence; validate transaction pairing and truncation").to_dict())
+        if pcap.get("ftp"):
+            findings.append(make_finding("Found plaintext FTP control-channel commands",
+                {"commands": pcap["ftp"][:500]}, name, "pcap_ftp_control_inventory", .85,
+                "Credentials in a challenge capture are sensitive evidence; do not reuse them outside its authorized scope").to_dict())
         if pcap.get("usb_hid_reports"):
             findings.append(make_finding("Extracted USBPcap HID keyboard report candidates", {"interfaces": pcap["usb_hid_interfaces"], "report_count": len(pcap["usb_hid_reports"]), "reports_hex": [item.hex() for item in pcap["usb_hid_reports"][:300]]}, name, "pcapng_usbhid_reports", 0.85, "Compare captures or decode key usage bytes in event order").to_dict())
     hid = _hid(data, file_type)
@@ -62,17 +94,224 @@ def analyze_forensics(path: str | Path, source_name: str | None = None) -> dict[
     protected = _encrypted_zip_entries(artifact)
     if protected:
         findings.append(make_finding("Archive contains password-protected entries", {"entries": protected[:100], "count": len(protected)}, name, "zip_encryption_flag_inspection", 0.95, "Obtain or investigate the challenge archive password before extraction").to_dict())
-    return {"success": True, "status": "analyzed", "engine": "forensics", "file_type": file_type, "sha256": digest, "findings": findings, "candidate_flags": [], "verification_status": "unverified"}
+    candidate_flags = _candidate_flags(findings, name)
+    return {"success": True, "status": "analyzed", "engine": "forensics", "file_type": file_type, "sha256": digest, "findings": findings, "candidate_flags": candidate_flags, "verification_status": "unverified"}
 
 
 def _detect_type(header: bytes) -> str:
-    signatures = [(b"\x7fELF", "ELF"), (b"MZ", "PE candidate"), (b"\x89PNG\r\n\x1a\n", "PNG"), (b"\xff\xd8\xff", "JPEG"), (b"PK\x03\x04", "ZIP"), (b"%PDF-", "PDF"), (b"SQLite format 3\x00", "SQLite")]
+    signatures = [(b"\x7fELF", "ELF"), (b"MZ", "PE candidate"), (b"\x89PNG\r\n\x1a\n", "PNG"), (b"\xff\xd8\xff", "JPEG"), (b"PK\x03\x04", "ZIP"), (b"%PDF-", "PDF"), (b"SQLite format 3\x00", "SQLite"), (b"\x1f\x8b", "GZIP"), (b"BZh", "BZIP2"), (b"\xfd7zXZ\x00", "XZ"), (b"GIF87a", "GIF"), (b"GIF89a", "GIF"), (b"BM", "BMP")]
     for signature, label in signatures:
         if header.startswith(signature):
             return label
     if header[:4] in (b"\xd4\xc3\xb2\xa1", b"\xa1\xb2\xc3\xd4", b"\x4d\x3c\xb2\xa1", b"\xa1\xb2\x3c\x4d") or header.startswith(b"\x0a\x0d\x0d\x0a"):
         return "PCAP"
+    if len(header) >= 262 and header[257:262] == b"ustar": return "TAR"
     return "unknown"
+
+
+_FLAG_PATTERN = re.compile(r"(?i)(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_-]{1,31}\{[^{}\"'<>\s]{1,256}\}")
+_ARCHIVE_EXPANDED_LIMIT = 64 * 1024 * 1024
+_ARCHIVE_ENTRY_LIMIT = 10000
+
+
+def _candidate_flags(findings: list[dict[str, Any]], source_name: str) -> list[dict[str, Any]]:
+    candidates = []
+    def visit(value: Any, method: str) -> None:
+        if isinstance(value, str):
+            for match in _FLAG_PATTERN.findall(value):
+                item = {"value": match, "source_file": source_name,
+                        "analysis_method": method, "confidence": .82, "verified": False}
+                if item not in candidates: candidates.append(item)
+        elif isinstance(value, dict):
+            for child in list(value.values())[:100]: visit(child, method)
+        elif isinstance(value, list):
+            for child in value[:500]: visit(child, method)
+    for finding in findings:
+        if finding.get("analysis_method") in {"pcap_http_payload_scan", "usb_hid_boot_keyboard", "png_jpeg_metadata", "png_chunk_inventory", "jpeg_trailing_data_inspection", "archive_metadata_inventory", "pdf_structure_inventory"}:
+            visit(finding.get("evidence", {}), str(finding.get("analysis_method", "forensic_text")))
+    return candidates[:64]
+
+
+def _png_anomalies(data: bytes, chunks: list[dict[str, Any]], source_name: str,
+                   findings: list[dict[str, Any]]) -> None:
+    names = [row.get("type") for row in chunks]
+    invalid_crc = [row for row in chunks if row.get("crc_valid") is False]
+    ihdr_count = names.count("IHDR")
+    issues = []
+    if invalid_crc: issues.append({"kind": "invalid_chunk_crc", "chunks": invalid_crc[:100]})
+    if ihdr_count != 1: issues.append({"kind": "ihdr_count", "count": ihdr_count})
+    if "IEND" not in names: issues.append({"kind": "missing_iend"})
+    if names and names[0] != "IHDR": issues.append({"kind": "ihdr_not_first", "first_chunk": names[0]})
+    if names.count("IEND") > 1: issues.append({"kind": "duplicate_iend", "count": names.count("IEND")})
+    if len(data) >= 24:
+        width, height = struct.unpack_from(">II", data, 16)
+        if not width or not height or width * height > 100_000_000:
+            issues.append({"kind": "dimension_limit_or_invalid", "width": width, "height": height,
+                           "pixel_limit": 100_000_000})
+    if issues:
+        findings.append(make_finding("Found PNG structural anomalies or resource-risk indicators",
+            {"issues": issues, "pixel_data_decoded": False}, source_name, "png_structural_anomaly_review", .92,
+            "Treat malformed chunks as suspicious evidence; this parser does not decode pixel data or LSB payloads").to_dict())
+
+
+def _archive_inventory(data: bytes, file_type: str) -> dict[str, Any] | None:
+    if file_type == "ZIP":
+        rows, duplicate_names, unsafe_names, encrypted, nested = [], [], [], [], []
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                entries = archive.infolist()
+                seen = set()
+                expanded = 0
+                ratio_exceeded = False
+                for item in entries[:_ARCHIVE_ENTRY_LIMIT]:
+                    normalized = item.filename.replace("\\", "/")
+                    folded = normalized.casefold()
+                    if folded in seen: duplicate_names.append(normalized)
+                    seen.add(folded)
+                    if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized) or any(part == ".." for part in normalized.split("/")):
+                        unsafe_names.append(normalized)
+                    mode = (item.external_attr >> 16) & 0xFFFF
+                    encrypted_flag = bool(item.flag_bits & 1)
+                    if encrypted_flag: encrypted.append(normalized)
+                    ratio = item.file_size / max(1, item.compress_size)
+                    ratio_exceeded = ratio_exceeded or ratio > 200
+                    expanded += item.file_size
+                    if item.filename.lower().endswith((".zip", ".tar", ".gz", ".bz2", ".xz")):
+                        nested.append(normalized)
+                    rows.append({"name": normalized[:1024], "size": item.file_size,
+                        "compressed_size": item.compress_size, "compression_ratio": round(ratio, 3),
+                        "encrypted": encrypted_flag, "symlink": stat.S_ISLNK(mode),
+                        "directory": item.is_dir()})
+                return {"format": "ZIP", "valid": True, "entry_count": len(entries),
+                    "entries": rows, "entries_truncated": len(entries) > _ARCHIVE_ENTRY_LIMIT,
+                    "expanded_size_declared": expanded, "duplicate_paths": sorted(set(duplicate_names))[:100],
+                    "unsafe_paths": sorted(set(unsafe_names))[:100], "password_protected_entries": encrypted[:100],
+                    "nested_archive_candidates": nested[:100],
+                    "resource_limit_exceeded": len(entries) > _ARCHIVE_ENTRY_LIMIT or expanded > _ARCHIVE_EXPANDED_LIMIT or ratio_exceeded}
+        except (zipfile.BadZipFile, OSError, ValueError) as error:
+            return {"format": "ZIP", "valid": False, "error": type(error).__name__}
+    if file_type == "TAR":
+        try:
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:
+                rows = []
+                seen = set(); duplicate=[]; unsafe=[]; expanded=0; nested=[]; count=0; truncated=False
+                for member in archive:
+                    count += 1
+                    if count > _ARCHIVE_ENTRY_LIMIT:
+                        truncated = True; break
+                    name = member.name.replace("\\", "/")
+                    if name.casefold() in seen: duplicate.append(name)
+                    seen.add(name.casefold())
+                    if name.startswith("/") or re.match(r"^[A-Za-z]:", name) or any(part == ".." for part in name.split("/")): unsafe.append(name)
+                    expanded += max(0, member.size)
+                    if Path(name).suffix.lower() in {".zip", ".tar", ".gz", ".bz2", ".xz"}: nested.append(name)
+                    rows.append({"name": name[:1024], "size": max(0, member.size),
+                        "regular_file": member.isfile(), "directory": member.isdir(),
+                        "symlink": member.issym(), "hardlink": member.islnk(),
+                        "device": member.isdev()})
+                return {"format": "TAR" if file_type == "TAR" else f"{file_type} containing TAR",
+                    "valid": True, "entry_count": min(count, _ARCHIVE_ENTRY_LIMIT), "entries": rows,
+                    "entries_truncated": truncated,
+                    "expanded_size_declared": expanded, "duplicate_paths": sorted(set(duplicate))[:100],
+                    "unsafe_paths": sorted(set(unsafe))[:100], "nested_archive_candidates": nested[:100],
+                    "resource_limit_exceeded": truncated or expanded > _ARCHIVE_EXPANDED_LIMIT,
+                    "extraction_performed": False}
+        except (tarfile.TarError, OSError, EOFError, ValueError):
+            pass
+    if file_type in {"GZIP", "BZIP2", "XZ"}:
+        try:
+            if file_type == "GZIP":
+                decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                expanded = decoder.decompress(data, _ARCHIVE_EXPANDED_LIMIT + 1)
+                complete = decoder.eof
+            elif file_type == "BZIP2":
+                decoder = bz2.BZ2Decompressor(); expanded = decoder.decompress(data, max_length=_ARCHIVE_EXPANDED_LIMIT + 1); complete = decoder.eof
+            else:
+                decoder = lzma.LZMADecompressor(); expanded = decoder.decompress(data, max_length=_ARCHIVE_EXPANDED_LIMIT + 1); complete = decoder.eof
+            ratio = len(expanded) / max(1, len(data))
+            nested_tar = (_archive_inventory(expanded, "TAR")
+                          if _detect_type(expanded[:8192]) == "TAR" else None)
+            return {"format": file_type, "valid": bool(complete), "compressed_size": len(data),
+                "expanded_size_observed": len(expanded), "compression_ratio": round(ratio, 3),
+                "expanded_size_limit": _ARCHIVE_EXPANDED_LIMIT,
+                "resource_limit_exceeded": len(expanded) > _ARCHIVE_EXPANDED_LIMIT or ratio > 200,
+                "embedded_signature": _detect_type(expanded[:8192]),
+                "nested_tar_inventory": nested_tar, "extraction_performed": False}
+        except (OSError, EOFError, ValueError, lzma.LZMAError, zlib.error):
+            return {"format": file_type, "valid": False, "error": "malformed_or_unsupported_compressed_stream",
+                    "extraction_performed": False}
+    return None
+
+
+def _pdf_inventory(data: bytes) -> dict[str, Any]:
+    sample = data[:32 * 1024 * 1024]
+    text = sample.decode("latin1", "replace")
+    fields = {}
+    for key in ("Title", "Author", "Subject", "Keywords", "Creator", "Producer", "CreationDate", "ModDate"):
+        match = re.search(r"/" + key + r"\s*\((.{0,512}?)\)", text, re.S)
+        if match: fields[key] = re.sub(r"\\([()\\])", r"\1", match.group(1))[:512]
+    indicators = {name: text.count(marker) for name, marker in {
+        "embedded_file": "/EmbeddedFile", "javascript": "/JavaScript", "open_action": "/OpenAction",
+        "launch_action": "/Launch", "uri_action": "/URI", "xfa_form": "/XFA"}.items() if marker in text}
+    return {"header_valid": data.startswith(b"%PDF-"), "version": data[5:8].decode("ascii", "replace"),
+        "file_size": len(data), "eof_marker_present": b"%%EOF" in data[-4096:],
+        "metadata_fields": fields, "object_declarations": len(re.findall(rb"\b\d+\s+\d+\s+obj\b", sample)),
+        "stream_markers": sample.count(b"stream"), "security_indicators": indicators,
+        "scan_truncated_at_bytes": min(len(data), len(sample)), "full_pdf_object_parsing": False}
+
+
+def _raster_header_inventory(data: bytes, kind: str) -> dict[str, Any]:
+    if kind == "BMP":
+        if len(data) < 26: return {"valid": False, "error": "truncated_bmp_header"}
+        declared, offset = struct.unpack_from("<II", data, 2)
+        header_size = struct.unpack_from("<I", data, 14)[0]
+        if header_size < 12 or 14 + header_size > len(data): return {"valid": False, "error": "invalid_dib_header_size"}
+        width = struct.unpack_from("<i", data, 18)[0] if header_size >= 40 else struct.unpack_from("<H", data, 18)[0]
+        height = abs(struct.unpack_from("<i", data, 22)[0]) if header_size >= 40 else struct.unpack_from("<H", data, 20)[0]
+        planes, bits = struct.unpack_from("<HH", data, 26 if header_size >= 40 else 22)
+        return {"valid": width > 0 and height > 0 and planes == 1,
+            "declared_file_size": declared, "pixel_offset": offset, "dib_header_size": header_size,
+            "width": width, "height": height, "planes": planes, "bits_per_pixel": bits,
+            "pixel_limit": 100_000_000, "dimension_limit_exceeded": width * height > 100_000_000,
+            "trailing_bytes_after_declared_size": max(0, len(data) - declared) if declared else None,
+            "pixel_data_decoded": False}
+    if len(data) < 13: return {"valid": False, "error": "truncated_gif_header"}
+    width, height = struct.unpack_from("<HH", data, 6)
+    packed = data[10]
+    pos = 13 + (3 * (2 ** ((packed & 7) + 1)) if packed & 0x80 else 0)
+    frames, delays, trailer = 0, [], False
+    def skip_subblocks(offset: int) -> int | None:
+        while offset < len(data):
+            length = data[offset]; offset += 1
+            if length == 0: return offset
+            if length > len(data) - offset: return None
+            offset += length
+        return None
+    while pos < len(data):
+        marker = data[pos]; pos += 1
+        if marker == 0x3b: trailer = True; break
+        if marker == 0x21:
+            if pos >= len(data): break
+            label = data[pos]; pos += 1
+            if label == 0xf9 and pos + 6 <= len(data) and data[pos] == 4:
+                delays.append(struct.unpack_from("<H", data, pos + 2)[0] * 10)
+            pos = skip_subblocks(pos)
+            if pos is None: break
+        elif marker == 0x2c:
+            if pos + 9 > len(data): break
+            frame_packed = data[pos + 8]; pos += 9; frames += 1
+            if frame_packed & 0x80: pos += 3 * (2 ** ((frame_packed & 7) + 1))
+            if pos >= len(data): break
+            pos += 1
+            pos = skip_subblocks(pos)
+            if pos is None: break
+        else: break
+    return {"valid": width > 0 and height > 0 and pos is not None,
+        "version": data[:6].decode("ascii", "replace"), "width": width, "height": height,
+        "frame_count": frames, "frame_delays_ms": delays[:1000], "trailer_present": trailer,
+        "trailing_bytes_after_trailer": max(0, len(data) - (pos or 0)) if trailer else 0,
+        "dimension_limit_exceeded": width * height > 100_000_000, "pixel_limit": 100_000_000,
+        "pixel_data_decoded": False}
 
 
 def _image_metadata(data: bytes) -> dict[str, Any]:
@@ -201,8 +440,10 @@ def _pcap(data: bytes, file_type: str):
         return None
     if data.startswith(b"\x0a\x0d\x0d\x0a"):
         interfaces, packets = _read_pcapng(data)
-        summary, streams, hid = _analyze_packets(packets, interfaces)
-        return {"summary": {"format":"pcapng","size":len(data),"packets":len(packets),"interfaces":interfaces,**summary},"http":_http(b"\n".join(streams)),"tcp_streams":[x.decode("latin1","replace")[:65536] for x in streams[:100]],"usb_hid_interfaces":[i for i,x in enumerate(interfaces) if x==249],"usb_hid_reports":hid[:10000]}
+        summary, streams, hid, dns, quality = _analyze_packets(packets, interfaces)
+        joined = b"\n".join(streams)
+        ftp = _ftp(joined)
+        return {"summary": {"format":"pcapng","size":len(data),"packets":len(packets),"interfaces":interfaces,**summary},"http":_http(joined),"ftp":ftp,"dns":dns[:1000],"tcp_streams":[x.decode("latin1","replace")[:65536] for x in streams[:100]],"stream_quality":quality[:100],"usb_hid_interfaces":[i for i,x in enumerate(interfaces) if x==249],"usb_hid_reports":hid[:10000]}
     endian = "<" if data[:4] in (b"\xd4\xc3\xb2\xa1", b"\x4d\x3c\xb2\xa1") else ">"
     offset, protocols, records = 24, Counter(), []
     while offset + 16 <= len(data) and len(records) < 100000:
@@ -213,16 +454,19 @@ def _pcap(data: bytes, file_type: str):
         packet = data[offset:offset + captured]
         offset += captured
         records.append((0,packet))
-    summary, streams, hid = _analyze_packets(records,[1])
-    return {"summary":{"format":"pcap","packets":len(records),"protocols":summary},"http":_http(b"\n".join(streams)),"tcp_streams":[x.decode("latin1","replace")[:65536] for x in streams[:100]],"usb_hid_interfaces":[],"usb_hid_reports":hid}
+    summary, streams, hid, dns, quality = _analyze_packets(records,[1])
+    joined = b"\n".join(streams)
+    return {"summary":{"format":"pcap","packets":len(records),"protocols":summary},"http":_http(joined),"ftp":_ftp(joined),"dns":dns[:1000],"tcp_streams":[x.decode("latin1","replace")[:65536] for x in streams[:100]],"stream_quality":quality[:100],"usb_hid_interfaces":[],"usb_hid_reports":hid}
 
 
 def _validate_capture(data: bytes) -> dict[str, Any]:
     issues: list[str] = []
     packets = blocks = 0
+    packet_limit = 100000
+    block_limit = 200000
     if data.startswith(b"\x0a\x0d\x0d\x0a"):
         pos = 0; endian = ""
-        while pos < len(data):
+        while pos < len(data) and blocks < block_limit:
             if len(data) - pos < 12:
                 issues.append(f"trailing truncated block header at offset {pos}"); break
             if data[pos:pos+4] == b"\x0a\x0d\x0d\x0a":
@@ -242,6 +486,7 @@ def _validate_capture(data: bytes) -> dict[str, Any]:
                 issues.append(f"block length trailer mismatch at offset {pos}"); break
             if kind == 6: packets += 1
             blocks += 1; pos += length
+        if pos < len(data) and blocks >= block_limit: issues.append("PCAPNG block validation limit reached")
         return {"format": "PCAPNG", "valid": not issues, "blocks_validated": blocks, "enhanced_packet_blocks": packets, "issues": issues}
     if len(data) < 24:
         return {"format": "PCAP", "valid": False, "packets_validated": 0, "issues": ["global header is truncated"]}
@@ -251,7 +496,7 @@ def _validate_capture(data: bytes) -> dict[str, Any]:
     if (major, minor) != (2, 4): issues.append(f"unexpected PCAP version {major}.{minor}")
     if snaplen == 0: issues.append("snapshot length is zero")
     pos = 24
-    while pos < len(data):
+    while pos < len(data) and packets < packet_limit:
         if len(data)-pos < 16:
             issues.append(f"packet header truncated at offset {pos}"); break
         _, _, captured, original = struct.unpack_from(endian+"IIII", data, pos)
@@ -262,6 +507,7 @@ def _validate_capture(data: bytes) -> dict[str, Any]:
         if original < captured:
             issues.append(f"original packet length smaller than captured length at offset {pos}")
         packets += 1; pos += 16+captured
+    if pos < len(data) and packets >= packet_limit: issues.append("PCAP packet validation limit reached")
     return {"format": "PCAP", "valid": not issues, "packets_validated": packets, "issues": issues}
 
 
@@ -289,7 +535,7 @@ def _read_pcapng(data:bytes):
 
 
 def _analyze_packets(packets,interfaces):
-    protocols=Counter(); streams={}; hid=[]
+    protocols=Counter(); streams={}; hid=[]; dns=[]
     for iid,packet in packets[:100000]:
         link=interfaces[iid] if iid<len(interfaces) else -1
         if link==249:
@@ -309,24 +555,82 @@ def _analyze_packets(packets,interfaces):
         ihl=(packet[off]&15)*4
         if ihl<20 or off+ihl>len(packet):continue
         proto=packet[off+9];src=packet[off+12:off+16];dst=packet[off+16:off+20];protocols["IPv4"]+=1;protocols[{6:"TCP",17:"UDP"}.get(proto,f"IP protocol {proto}")]+=1
+        if proto==17 and off+ihl+8<=len(packet):
+            udp=off+ihl; sport,dport,udp_len=struct.unpack_from(">HHH",packet,udp)
+            if udp_len>=8 and udp+udp_len<=len(packet) and (sport==53 or dport==53):
+                protocols["DNS"]+=1
+                record=_parse_dns(packet[udp+8:udp+udp_len])
+                if record: record["source"]=".".join(str(x) for x in src);record["destination"]=".".join(str(x) for x in dst);dns.append(record)
+            continue
         if proto!=6 or off+ihl+20>len(packet):continue
         tcp=off+ihl; sport,dport,seq=struct.unpack_from(">HHI",packet,tcp); thl=(packet[tcp+12]>>4)*4
         if thl<20:continue
         payload=packet[tcp+thl:]
         if payload:
             key=(src,dst,sport,dport); streams.setdefault(key,[]).append((seq,payload))
-    assembled=[]
+    assembled=[];quality=[]
     for key,parts in list(streams.items())[:1000]:
-        out=bytearray();end=None
+        out=bytearray();end=None;gaps=[];overlaps=0;duplicates=0
         for seq,payload in sorted(parts,key=lambda x:x[0]):
+            if end is not None and seq>end:gaps.append({"offset":len(out),"missing_sequence_bytes":seq-end})
             if end is not None and seq<end:
                 overlap=end-seq
-                if overlap>=len(payload):continue
+                overlaps+=1
+                if overlap>=len(payload):duplicates+=1;continue
                 payload=payload[overlap:]
             out.extend(payload);end=seq+len(payload)
             if len(out)>2*1024*1024:break
         assembled.append(bytes(out[:2*1024*1024]))
-    return dict(protocols),assembled,hid
+        quality.append({"source": ".".join(str(x) for x in key[0]), "destination": ".".join(str(x) for x in key[1]),
+            "source_port": key[2], "destination_port": key[3], "packet_payloads": len(parts),
+            "gap_count": len(gaps), "gaps": gaps[:100], "overlap_count": overlaps,
+            "fully_overlapped_payloads": duplicates, "reassembly_truncated": len(out)>2*1024*1024})
+    return dict(protocols),assembled,hid,dns,quality
+
+
+def _parse_dns(payload: bytes) -> dict[str, Any] | None:
+    if len(payload)<12:return None
+    ident,flags,qd,an,ns,ar=struct.unpack_from(">HHHHHH",payload,0)
+    if qd>32:return None
+    questions=[];pos=12
+    for _ in range(qd):
+        labels=[];seen=set();jumps=0
+        while pos<len(payload):
+            length=payload[pos]
+            if length==0:pos+=1;break
+            if length&0xc0==0xc0:
+                if pos+1>=len(payload):return None
+                pointer=((length&0x3f)<<8)|payload[pos+1]
+                if pointer>=len(payload) or pointer in seen:return None
+                seen.add(pointer);jumps+=1
+                if jumps>16:return None
+                # Decode a pointer target with a bounded, temporary cursor.
+                cursor=pointer;ptr_labels=[]
+                while cursor<len(payload) and jumps<=16:
+                    part=payload[cursor]
+                    if part==0:break
+                    if part&0xc0==0xc0:
+                        if cursor+1>=len(payload):break
+                        cursor=((part&0x3f)<<8)|payload[cursor+1];jumps+=1;continue
+                    if part>63 or cursor+1+part>len(payload):break
+                    ptr_labels.append(payload[cursor+1:cursor+1+part].decode("ascii","replace"));cursor+=1+part
+                labels.extend(ptr_labels);pos+=2;break
+            if length>63 or pos+1+length>len(payload):return None
+            labels.append(payload[pos+1:pos+1+length].decode("ascii","replace"));pos+=1+length
+        if pos+4>len(payload):return None
+        qtype,qclass=struct.unpack_from(">HH",payload,pos);pos+=4
+        questions.append({"name":".".join(labels)[:255],"type":qtype,"class":qclass})
+    return {"transaction_id":ident,"is_response":bool(flags&0x8000),"response_code":flags&0xf,
+        "truncated":bool(flags&0x0200),"question_count":qd,"answer_count":an,"questions":questions}
+
+
+def _ftp(data: bytes) -> list[dict[str,str]]:
+    text=data.decode("latin1","replace")
+    output=[]
+    for match in re.finditer(r"(?im)^(USER|PASS|ACCT|230|331|530)\s+([^\r\n]{1,200})",text):
+        output.append({"command_or_code":match.group(1).upper(),"value":match.group(2)[:200]})
+        if len(output)>=500:break
+    return output
 
 
 def _http(data: bytes) -> list[str]:
@@ -382,7 +686,8 @@ def compare_hid_captures(player_path: str | Path, reference_path: str | Path, pl
                 decoded.append(delta)
     text=bytes(decoded).decode("ascii","replace")
     findings.append(make_finding("Compared matching USB HID boot-keyboard report positions",{"report_count":len(player),"changed_keycode_slots":len(differences),"differences":differences[:500],"candidate_text":text if text.isprintable() else "","player_capture":player_name,"reference_capture":reference_name},player_name,"usb_hid_differential_comparison",.7,"Check capture alignment, HID descriptors, and whether changes form a challenge-consistent message").to_dict())
-    return {"success":True,"status":"analyzed","engine":"forensics","findings":findings,"candidate_flags":[],"verification_status":"unverified"}
+    flags=[{"value":match,"source_file":player_name,"analysis_method":"usb_hid_differential_comparison","confidence":.7,"verified":False} for match in _FLAG_PATTERN.findall(text)]
+    return {"success":True,"status":"analyzed","engine":"forensics","findings":findings,"candidate_flags":flags,"verification_status":"unverified"}
 
 
 def _nested_zip(path: Path) -> list[str]:

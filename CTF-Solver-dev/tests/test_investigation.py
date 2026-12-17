@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import tempfile
 import threading
 import unittest
@@ -52,6 +53,7 @@ class InvestigationEngineTests(unittest.TestCase):
         self.assertEqual("valid", candidate["flag_format_status"])
         self.assertFalse(candidate["challenge_checker_verified"])
         self.assertEqual("unverified", candidate["verification_status"])
+        self.assertEqual(["discovered", "decoded", "structurally_validated"], candidate["lifecycle"])
 
     def test_independent_candidate_reproduction_requires_distinct_engines(self):
         encoded = base64.b64encode(b"CTF{synthetic_reproduced_only}").decode()
@@ -170,6 +172,33 @@ class InvestigationEngineTests(unittest.TestCase):
         with self.assertRaises(ValueError): normalize_budgets({"max_iterations": 999999})
         (self.root / "page.html").write_text("<html></html>", encoding="utf-8")
         self.assertEqual("invalid_arguments", self.run_engine(filenames=["../outside"])["status"])
+
+    def test_crypto_planner_dispatches_evidence_supported_pipeline(self):
+        encoded = base64.b64encode(b"CTF{planner_dispatch}").decode("ascii")
+        (self.root / "message.txt").write_text(encoded, encoding="ascii")
+        result = self.run_engine(engines=["crypto"])
+        operations = [step["operation"] for step in result["operations_performed"]]
+        self.assertIn("crypto.plan", operations)
+        self.assertIn("crypto.pipeline", operations)
+        self.assertTrue(any(step.get("handoff_from") == "crypto_planner" for step in result["operations_performed"]))
+        self.assertTrue(any(item["value"] == "CTF{planner_dispatch}" for item in result["candidate_flags"]))
+
+    def test_trusted_digest_verifier_marks_only_exact_candidate(self):
+        expected = "CTF{trusted_digest_check}"
+        encoded = base64.b64encode(expected.encode()).decode()
+        (self.root / "message.txt").write_text(encoded, encoding="ascii")
+        digest = hashlib.sha256(expected.encode()).hexdigest()
+        result = self.run_engine(engines=["crypto"], candidate_verifier_sha256=digest)
+        candidate = next(item for item in result["candidate_flags"] if item["value"] == expected)
+        self.assertEqual("challenge-verified", result["verification_status"])
+        self.assertFalse(candidate["challenge_checker_verified"])
+        self.assertTrue(candidate["challenge_verifier_verified"])
+        self.assertEqual("challenge-verified", candidate["lifecycle"][-1])
+
+    def test_invalid_candidate_verifier_is_rejected(self):
+        (self.root / "message.txt").write_text("ordinary", encoding="ascii")
+        result = self.run_engine(engines=["crypto"], candidate_verifier_sha256="not-a-digest")
+        self.assertEqual("invalid_arguments", result["status"])
 
 
 if __name__ == "__main__":

@@ -1,8 +1,12 @@
 import base64
 import hashlib
+import gzip
+import bz2
+import lzma
 import io
 import struct
 import tempfile
+import tarfile
 import unittest
 import zipfile
 from pathlib import Path
@@ -213,6 +217,101 @@ class ForensicsEngineTests(unittest.TestCase):
             result = analyze_forensics(path)
         metadata = next(item["evidence"] for item in result["findings"] if item["analysis_method"] == "png_jpeg_metadata")
         self.assertEqual("secret synthetic note", metadata["EXIF:UserComment"]["value"])
+
+    def test_png_crc_anomaly_and_flag_metadata_remain_unverified(self):
+        data = bytearray(_png("CTF{png_metadata_fixture}"))
+        data[-8] ^= 0x01
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "odd.png"; path.write_bytes(data)
+            result = analyze_forensics(path)
+        methods = {item["analysis_method"] for item in result["findings"]}
+        self.assertIn("png_structural_anomaly_review", methods)
+        candidate = next(item for item in result["candidate_flags"] if item["value"] == "CTF{png_metadata_fixture}")
+        self.assertFalse(candidate["verified"])
+        self.assertEqual("unverified", result["verification_status"])
+
+    def test_gzip_and_tar_metadata_are_bounded_and_nonextracting(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            gz = root / "note.gz"; gz.write_bytes(gzip.compress(b"CTF{gzip_fixture}"))
+            gzip_result = analyze_forensics(gz)
+            gz_finding = next(x for x in gzip_result["findings"] if x["analysis_method"] == "archive_metadata_inventory")
+            self.assertEqual("GZIP", gz_finding["evidence"]["format"])
+            self.assertFalse(gz_finding["evidence"]["extraction_performed"])
+            for suffix, packed, expected_format in (("bz2", bz2.compress(b"CTF{bzip_fixture}"), "BZIP2"),
+                                                     ("xz", lzma.compress(b"CTF{xz_fixture}"), "XZ")):
+                compressed_path = root / f"note.{suffix}"; compressed_path.write_bytes(packed)
+                compressed_result = analyze_forensics(compressed_path)
+                compressed_info = next(x["evidence"] for x in compressed_result["findings"] if x["analysis_method"] == "archive_metadata_inventory")
+                self.assertEqual(expected_format, compressed_info["format"])
+                self.assertTrue(compressed_info["valid"])
+
+            tar_path = root / "bundle.tar"
+            with tarfile.open(tar_path, "w") as archive:
+                payload = b"synthetic content"
+                info = tarfile.TarInfo("note.txt"); info.size = len(payload)
+                archive.addfile(info, io.BytesIO(payload))
+            tar_result = analyze_forensics(tar_path)
+            tar_finding = next(x for x in tar_result["findings"] if x["analysis_method"] == "archive_metadata_inventory")
+            self.assertEqual("note.txt", tar_finding["evidence"]["entries"][0]["name"])
+            self.assertFalse(tar_finding["evidence"]["extraction_performed"])
+            tar_bytes = io.BytesIO()
+            with tarfile.open(fileobj=tar_bytes, mode="w") as archive:
+                payload = b"nested tar member"
+                info = tarfile.TarInfo("inside.txt"); info.size = len(payload)
+                archive.addfile(info, io.BytesIO(payload))
+            tar_gz = root / "bundle.tar.gz"; tar_gz.write_bytes(gzip.compress(tar_bytes.getvalue()))
+            wrapped = analyze_forensics(tar_gz)
+            wrapped_info = next(x["evidence"] for x in wrapped["findings"] if x["analysis_method"] == "archive_metadata_inventory")
+            self.assertEqual("inside.txt", wrapped_info["nested_tar_inventory"]["entries"][0]["name"])
+
+            bomb = root / "high-ratio.gz"; bomb.write_bytes(gzip.compress(b"A" * (2 * 1024 * 1024)))
+            bomb_result = analyze_forensics(bomb)
+            bomb_info = next(x["evidence"] for x in bomb_result["findings"] if x["analysis_method"] == "archive_metadata_inventory")
+            self.assertTrue(bomb_info["resource_limit_exceeded"])
+            malformed = root / "bad.gz"; malformed.write_bytes(b"\x1f\x8bnot-a-gzip-stream")
+            malformed_result = analyze_forensics(malformed)
+            malformed_info = next(x["evidence"] for x in malformed_result["findings"] if x["analysis_method"] == "archive_metadata_inventory")
+            self.assertFalse(malformed_info["valid"])
+
+    def test_bmp_gif_and_pdf_structure_inventory(self):
+        bmp = bytearray(58); bmp[:2] = b"BM"; struct.pack_into("<I", bmp, 2, len(bmp)); struct.pack_into("<I", bmp, 10, 54)
+        struct.pack_into("<IiiHHIIiiII", bmp, 14, 40, 1, 1, 1, 24, 0, 4, 0, 0, 0, 0)
+        gif = b"GIF89a" + struct.pack("<HHBBB", 1, 1, 0, 0, 0) + b"\x2c" + struct.pack("<HHHHB", 0, 0, 1, 1, 0) + b"\x02\x02\x44\x01\x00\x3b"
+        pdf = b"%PDF-1.7\n1 0 obj << /Title (Synthetic Evidence) /OpenAction 2 0 R >> endobj\n/JavaScript\n%%EOF"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            rows = []
+            for name, raw, expected in (("image.bmp", bytes(bmp), "bmp_structure_inventory"),
+                                        ("image.gif", gif, "gif_structure_inventory"),
+                                        ("doc.pdf", pdf, "pdf_structure_inventory")):
+                path = root / name; path.write_bytes(raw)
+                result = analyze_forensics(path)
+                finding = next(x for x in result["findings"] if x["analysis_method"] == expected)
+                rows.append((result["file_type"], finding["evidence"]))
+        self.assertEqual(["BMP", "GIF", "PDF"], [row[0] for row in rows])
+        self.assertEqual((1, 1), (rows[0][1]["width"], rows[0][1]["height"]))
+        self.assertEqual(1, rows[1][1]["frame_count"])
+        self.assertIn("open_action", rows[2][1]["security_indicators"])
+
+    def test_pcap_sequence_gaps_and_dns_questions_are_reported(self):
+        first = _ethernet_ipv4_tcp(100, b"GET /first HTTP/1.1\r\n")
+        second = _ethernet_ipv4_tcp(200, b"Host: synthetic.invalid\r\n\r\n")
+        dns_name = b"\x07example\x03com\x00"
+        dns = struct.pack(">HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0) + dns_name + struct.pack(">HH", 1, 1)
+        ethernet = bytes.fromhex("00112233445566778899aabb0800")
+        udp = struct.pack(">HHHH", 53000, 53, len(dns) + 8, 0) + dns
+        ip = bytearray(20); ip[0] = 0x45; struct.pack_into(">H", ip, 2, 20 + len(udp)); ip[8], ip[9] = 64, 17
+        ip[12:16] = bytes((10, 0, 0, 1)); ip[16:20] = bytes((10, 0, 0, 2))
+        dns_packet = ethernet + bytes(ip) + udp
+        capture = _pcap_header([first, second, dns_packet])
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "dns_gap.pcap"; path.write_bytes(capture)
+            result = analyze_forensics(path)
+        quality = next(item["evidence"]["streams"] for item in result["findings"] if item["analysis_method"] == "pcap_tcp_sequence_quality")
+        self.assertGreater(quality[0]["gap_count"], 0)
+        dns_finding = next(item["evidence"] for item in result["findings"] if item["analysis_method"] == "pcap_dns_question_inventory")
+        self.assertEqual("example.com", dns_finding["messages"][0]["questions"][0]["name"])
 
 
 def _png(comment):
