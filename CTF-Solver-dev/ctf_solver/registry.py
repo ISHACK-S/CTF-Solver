@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 import os
 import re
+import ipaddress
 from pathlib import Path
 from typing import Mapping
 
@@ -113,14 +114,18 @@ def discover_engine(path: str | None = None) -> ExecutionEngine:
 
 
 def _nmap_arguments(parameters: Mapping[str, object]) -> list[str]:
-    target = str(parameters["target"])
-    args = [str(parameters.get("scan_type", "-sV"))]
-    if args[0] not in {"-sV", "-sT", "-sU", "-sS", "-sn"}:
+    targets = parameters.get("_authorized_targets")
+    if not isinstance(targets, list) or not targets:
+        raise ValueError("Nmap targets must be authorized before command construction")
+    ipv6 = ipaddress.ip_address(str(targets[0])).version == 6
+    scan_type = parameters.get("scan_type", "-sV")
+    if not isinstance(scan_type, str) or scan_type not in {"-sV", "-sT", "-sU", "-sS", "-sn"}:
         raise ValueError("unsupported scan_type")
+    args = (["-6"] if ipv6 else []) + ["-Pn", "-n", scan_type]
     ports = str(parameters.get("ports", ""))
     if ports:
         args.extend(["-p", ports])
-    args.append(target)
+    args.extend(str(target) for target in targets)
     return args
 
 
@@ -189,11 +194,11 @@ def _capinfos_arguments(parameters: Mapping[str, object]) -> list[str]:
 
 
 def _validate_nmap(parameters: Mapping[str, object]) -> None:
-    target = str(parameters["target"])
-    if not target or len(target) > 253 or any(char.isspace() for char in target) or target.startswith("-"):
+    target = parameters.get("target")
+    if not isinstance(target, str) or not target or len(target) > 253 or any(char.isspace() for char in target) or target.startswith("-"):
         raise ValueError("target must be a hostname or IP without whitespace or option prefixes")
-    ports = str(parameters.get("ports", ""))
-    if ports and not re.fullmatch(r"[0-9,-]+", ports):
+    ports = parameters.get("ports", "")
+    if not isinstance(ports, str) or len(ports) > 1024 or (ports and not re.fullmatch(r"[0-9,-]+", ports)):
         raise ValueError("ports may contain only digits, commas, and hyphens")
 
 

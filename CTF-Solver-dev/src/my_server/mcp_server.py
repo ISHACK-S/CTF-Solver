@@ -66,7 +66,10 @@ class KaliToolsClient:
     def safe_post(self, endpoint: str, json_data: Dict[str, Any]) -> Dict[str, Any]:
         operation_map = {"api/tools/nmap": "nmap.scan", "api/forensics/exiftool": "exiftool.inspect"}
         if endpoint in operation_map:
-            return self.run_operation(operation_map[endpoint], json_data)
+            parameters = dict(json_data)
+            session_id = parameters.pop("session_id", None)
+            return self.run_operation(operation_map[endpoint], parameters,
+                session_id=session_id if isinstance(session_id, str) else None)
         path_map = {
             "api/session/create": "api/sessions",
             "api/file/upload": "api/artifacts/upload",
@@ -105,8 +108,12 @@ class KaliToolsClient:
         """Reject legacy shell execution requests."""
         return {"success": False, "status": "unsupported", "error": "Arbitrary shell commands are disabled"}
 
-    def run_operation(self, operation: str, parameters: Dict[str, Any]) -> Dict[str, Any]:
-        return self.safe_post("api/operations/run", {"operation": operation, "parameters": parameters})
+    def run_operation(self, operation: str, parameters: Dict[str, Any],
+                      session_id: Optional[str] = None) -> Dict[str, Any]:
+        payload = {"operation": operation, "parameters": parameters}
+        if session_id is not None:
+            payload["session_id"] = session_id
+        return self.safe_post("api/operations/run", payload)
 
     def run_analysis(self, session_id: str, operation: str, parameters: Dict[str, Any]) -> Dict[str, Any]:
         return self.safe_post("api/analysis/run", {"session_id": session_id, "operation": operation, "parameters": parameters})
@@ -161,6 +168,7 @@ def setup_mcp_server(kali_client: KaliToolsClient) -> FastMCP:
         "idempotentHint": True
     })
     def nmap_scan(
+        session_id: str,
         target: str,
         scan_type: str = "-sV",
         ports: str = "",
@@ -170,15 +178,17 @@ def setup_mcp_server(kali_client: KaliToolsClient) -> FastMCP:
         Execute an Nmap network scan to discover hosts, open ports, services, and versions.
 
         Args:
-            target: Target IP address or hostname to scan (e.g., '192.168.1.1' or 'example.com')
-            scan_type: Nmap scan type - use '-sV' for version detection, '-sS' for SYN scan, '-sT' for TCP connect, '-sU' for UDP scan, or '-A' for aggressive scan (default: '-sV')
-            ports: Ports to scan - can be single port '80', range '1-1000', comma-separated list '22,80,443', or empty for default ports (default: '')
-            additional_args: Additional Nmap arguments like '-O' for OS detection or '--script vuln' for vulnerability scripts (default: '')
+            session_id: Session ID whose scope explicitly authorizes the target, transport protocol, and requested ports
+            target: One target IP address or hostname explicitly authorized for this session
+            scan_type: Registered Nmap scan type: '-sV', '-sT', '-sU', '-sS', or '-sn' (default: '-sV')
+            ports: Explicit ports to scan; every port must be authorized for the session (for example '80,443')
+            additional_args: Reserved for compatibility; custom Nmap arguments are not accepted
 
         Returns:
             Scan results including discovered ports, services, and version information
         """
         data = {
+            "session_id": session_id,
             "target": target,
             "scan_type": scan_type,
             "ports": ports,
@@ -1929,7 +1939,8 @@ Specify these paths in the wordlist parameter of scanning tools like gobuster, d
 
 ## Phase 1: Initial Discovery
 1. Run server_health() to verify Kali tools are available
-2. Run nmap_scan(target="{target}", scan_type="-sV", ports="") for initial port discovery
+2. After authorize_ctf_target(session_id=..., hosts=[...], ports=[...], protocols=[...]),
+   run nmap_scan(session_id=..., target="{target}", scan_type="-sV", ports="80,443")
 
 ## Phase 2: Service Enumeration
 Based on open ports from Phase 1:

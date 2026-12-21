@@ -91,7 +91,9 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             })
             return
         if urlparse(self.path).path == "/api/tools/nmap":
-            self._write_json(200, self.engine.run("nmap.scan", self._read_json()))
+            body = self._body_or_error()
+            if body is not None:
+                self._run_nmap_request(body.get("session_id"), body)
             return
         if urlparse(self.path).path == "/api/forensics/exiftool":
             body = self._body_or_error()
@@ -134,6 +136,11 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             self._write_json(401, {"success": False, "status": "unauthorized", "error": "Bearer token required"})
             return
         path = urlparse(self.path).path
+        if path == "/api/tools/nmap":
+            body = self._body_or_error()
+            if body is not None:
+                self._run_nmap_request(body.get("session_id"), body)
+            return
         if path.startswith("/api/browser/"):
             body = self._body_or_error(MAX_WEB_REQUEST_BYTES)
             if body is None: return
@@ -172,7 +179,7 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                 action = path.rsplit("/", 1)[-1]
                 self.network_limiter.check(session_id)
                 if action == "scope":
-                    scope = TargetScope.parse(body.get("scope"))
+                    scope = TargetScope.parse(body.get("scope")).with_nmap_bindings()
                     self.sessions.update_context(session_id, "local", "target_scope", scope.public_dict())
                     self._record_network_event(session_id, {"operation": "scope", "status": "authorized_scope_recorded", "scope": scope.public_dict()})
                     self._write_json(200, {"success": True, "status": "authorized_scope_recorded", "scope": scope.public_dict()})
@@ -413,6 +420,10 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             body = self._body_or_error()
             if body is None:
                 return
+            if body.get("key") == "target_scope":
+                self._write_json(400, {"success": False, "status": "invalid_arguments",
+                    "error": "Target scope must be recorded through the authorized scope endpoint"})
+                return
             try:
                 updated = self.sessions.update_context(str(body.get("session_id", "")), "local", str(body.get("key", "")), body.get("value"))
                 self._write_json(200 if updated else 404, {"success": updated, "status": "updated" if updated else "missing_session"})
@@ -437,6 +448,9 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             operation = body.get("operation")
             if not isinstance(operation, str):
                 self._write_json(400, {"error": "operation must be a string"})
+                return
+            if operation == "nmap.scan":
+                self._run_nmap_request(body.get("session_id"), body.get("parameters", {}))
                 return
             spec = self.engine.operations.get(operation)
             if spec is None:
@@ -487,6 +501,31 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
         except FileNotFoundError:
             self._write_json(404, {"success": False, "status": "missing_artifact", "error": "Artifact not found"})
             return None
+
+    def _run_nmap_request(self, session_id: object, parameters: object) -> None:
+        if not isinstance(session_id, str) or not session_id:
+            self._write_json(400, {"success": False, "status": "missing_session",
+                "error": "Nmap scans require an authenticated session_id"})
+            return
+        if not isinstance(parameters, dict):
+            self._write_json(400, {"success": False, "status": "invalid_arguments",
+                "error": "Nmap parameters must be an object"})
+            return
+        record = self.sessions.get(session_id, "local")
+        if not record:
+            self._write_json(404, {"success": False, "status": "missing_session",
+                "error": "Session not found or expired"})
+            return
+        try:
+            scope = TargetScope.parse(record["context"].get("target_scope"))
+            self.network_limiter.check(session_id)
+        except (ScopeError, TypeError, ValueError) as error:
+            self._write_json(403, {"success": False, "status": "scope_blocked",
+                "error": str(error) or "an explicit authorized target scope is required"})
+            return
+        result = self.engine.run("nmap.scan", parameters, authorization_scope=scope)
+        status_code = 403 if result.get("status") == "scope_blocked" else 200
+        self._write_json(status_code, result)
 
     def _session_error(self, error: Exception) -> None:
         if isinstance(error, OverflowError):
