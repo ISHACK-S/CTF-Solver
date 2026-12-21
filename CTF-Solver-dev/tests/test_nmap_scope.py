@@ -228,7 +228,10 @@ class NmapHttpEnforcementTests(unittest.TestCase):
             with urlopen(request, timeout=5) as response:
                 return response.status, json.loads(response.read())
         except HTTPError as error:
-            return error.code, json.loads(error.read())
+            try:
+                return error.code, json.loads(error.read())
+            finally:
+                error.close()
 
     def test_generic_and_legacy_routes_share_server_side_enforcement(self):
         self.authorize()
