@@ -99,11 +99,13 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             body = self._body_or_error()
             if body is None: return
             try:
-                workspace = self.sessions.workspace_for(str(body.get("session_id", "")), "local")
+                with self.sessions.operation(str(body.get("session_id", "")), "local") as session:
+                    workspace = Path(session["workspace"])
+                    result = self.engine.run("exiftool.inspect", body, workspace_root=workspace)
             except KeyError:
                 self._write_json(404, {"success": False, "status": "missing_session", "error": "Session not found or expired"})
                 return
-            self._write_json(200, self.engine.run("exiftool.inspect", body, workspace_root=workspace))
+            self._write_json(200, result)
             return
         path = urlparse(self.path).path
         if path == "/api/sessions":
@@ -145,23 +147,21 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             body = self._body_or_error(MAX_WEB_REQUEST_BYTES)
             if body is None: return
             session_id = str(body.get("session_id", ""))
-            if not self.sessions.get(session_id, "local"):
-                self._write_json(404, {"success": False, "status": "missing_session", "error": "Session not found or expired"})
-                return
             operation = path.rsplit("/", 1)[-1].replace("-", "_")
-            record = self.sessions.get(session_id, "local")
             try:
-                scope = TargetScope.parse(record["context"].get("target_scope"))
-                self.network_limiter.check(session_id)
-                result = self.browser_manager.call(operation, session_id, body.get("browser_session_id"), scope=scope.public_dict(),
-                    workspace=self.sessions.workspace_for(session_id, "local"), **{k:v for k,v in body.items() if k not in {"session_id", "browser_session_id"}})
-                self._record_network_event(session_id, {"operation": f"browser.{operation}",
-                    **{k: v for k, v in result.items() if k in {"status", "status_code", "artifact", "browser_session_id"}}})
+                with self.sessions.operation(session_id, "local") as record:
+                    scope = TargetScope.parse(record["context"].get("target_scope"))
+                    self.network_limiter.check(session_id)
+                    result = self.browser_manager.call(operation, session_id, body.get("browser_session_id"), scope=scope.public_dict(),
+                        workspace=Path(record["workspace"]), **{k:v for k,v in body.items() if k not in {"session_id", "browser_session_id"}})
+                    self._record_network_event(session_id, {"operation": f"browser.{operation}",
+                        **{k: v for k, v in result.items() if k in {"status", "status_code", "artifact", "browser_session_id"}}})
                 self._write_json(200, result)
             except ScopeError as error:
                 self._write_json(403, {"success": False, "status": "scope_blocked", "error": str(error)})
             except KeyError as error:
-                self._write_json(404, {"success": False, "status": "missing_browser", "error": str(error)})
+                status = "missing_session" if error.args == ("session not found",) else "missing_browser"
+                self._write_json(404, {"success": False, "status": status, "error": str(error)})
             except (ValueError, TypeError, TimeoutError) as error:
                 self._write_json(400, {"success": False, "status": "invalid_arguments", "error": str(error)})
             except Exception as error:
@@ -171,50 +171,49 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             body = self._body_or_error(MAX_WEB_REQUEST_BYTES)
             if body is None: return
             session_id = str(body.get("session_id", ""))
-            record = self.sessions.get(session_id, "local")
-            if not record:
-                self._write_json(404, {"success": False, "status": "missing_session", "error": "Session not found or expired"})
-                return
             try:
-                action = path.rsplit("/", 1)[-1]
-                self.network_limiter.check(session_id)
-                if action == "scope":
-                    scope = TargetScope.parse(body.get("scope")).with_nmap_bindings()
-                    self.sessions.update_context(session_id, "local", "target_scope", scope.public_dict())
-                    self._record_network_event(session_id, {"operation": "scope", "status": "authorized_scope_recorded", "scope": scope.public_dict()})
-                    self._write_json(200, {"success": True, "status": "authorized_scope_recorded", "scope": scope.public_dict()})
-                    return
-                scope = TargetScope.parse(record["context"].get("target_scope"))
-                if action == "http":
-                    method = body.get("method", "GET").upper()
-                    if method in {"POST", "PUT", "PATCH", "DELETE"} and not scope.active_testing:
-                        raise ScopeError("state-changing HTTP methods require explicit active_testing authorization")
-                    result = bounded_http_request(scope, method, body.get("url", ""),
-                        headers=body.get("headers"), json_body=body.get("json_body"), form=body.get("form"),
-                        body=body.get("body"), timeout=body.get("timeout", 10), max_bytes=body.get("max_bytes", 1024*1024),
-                        allow_delete=scope.active_testing, include_sensitive=body.get("include_sensitive", False))
-                    self._record_network_event(session_id, {"operation": "http", "method": method, "url": _redact_url(result.get("url", "")),
-                        "status_code": result.get("status_code"), "redirects": result.get("redirects", []), "body_bytes": result.get("body_bytes")})
-                    self._write_json(200, result); return
-                if action == "tcp-connect":
-                    result = self.tcp_sessions.connect(session_id, scope, body.get("host", ""), body.get("port"),
-                        tls=body.get("tls", False), timeout=body.get("timeout", 5))
-                elif action == "tcp-send":
-                    result = self.tcp_sessions.send(session_id, body.get("tcp_session_id", ""), text=body.get("text"), hex_data=body.get("hex_data"))
-                elif action == "tcp-receive":
-                    result = self.tcp_sessions.receive(session_id, body.get("tcp_session_id", ""), body.get("timeout", 1), body.get("max_bytes", 8192))
-                elif action == "tcp-status":
-                    result = self.tcp_sessions.status(session_id, body.get("tcp_session_id", ""))
-                elif action == "tcp-close":
-                    result = self.tcp_sessions.close(session_id, body.get("tcp_session_id", ""))
-                else:
-                    self._write_json(400, {"success": False, "status": "unsupported", "operation": action}); return
-                self._record_network_event(session_id, {"operation": action, **{k: v for k, v in result.items() if k in {"status", "status_code", "url", "bytes_sent", "bytes_received", "tcp_session_id"}}})
-                self._write_json(200, result)
+                with self.sessions.operation(session_id, "local") as record:
+                    action = path.rsplit("/", 1)[-1]
+                    self.network_limiter.check(session_id)
+                    if action == "scope":
+                        scope = TargetScope.parse(body.get("scope")).with_nmap_bindings()
+                        self.sessions.update_context(session_id, "local", "target_scope", scope.public_dict())
+                        self._record_network_event(session_id, {"operation": "scope", "status": "authorized_scope_recorded", "scope": scope.public_dict()})
+                        self._write_json(200, {"success": True, "status": "authorized_scope_recorded", "scope": scope.public_dict()})
+                        return
+                    scope = TargetScope.parse(record["context"].get("target_scope"))
+                    if action == "http":
+                        method = body.get("method", "GET").upper()
+                        if method in {"POST", "PUT", "PATCH", "DELETE"} and not scope.active_testing:
+                            raise ScopeError("state-changing HTTP methods require explicit active_testing authorization")
+                        result = bounded_http_request(scope, method, body.get("url", ""),
+                            headers=body.get("headers"), json_body=body.get("json_body"), form=body.get("form"),
+                            body=body.get("body"), timeout=body.get("timeout", 10), max_bytes=body.get("max_bytes", 1024*1024),
+                            allow_delete=scope.active_testing, include_sensitive=body.get("include_sensitive", False))
+                        self._record_network_event(session_id, {"operation": "http", "method": method, "url": _redact_url(result.get("url", "")),
+                            "status_code": result.get("status_code"), "redirects": result.get("redirects", []), "body_bytes": result.get("body_bytes")})
+                        self._write_json(200, result); return
+                    if action == "tcp-connect":
+                        result = self.tcp_sessions.connect(session_id, scope, body.get("host", ""), body.get("port"),
+                            tls=body.get("tls", False), timeout=body.get("timeout", 5))
+                    elif action == "tcp-send":
+                        result = self.tcp_sessions.send(session_id, body.get("tcp_session_id", ""), text=body.get("text"), hex_data=body.get("hex_data"))
+                    elif action == "tcp-receive":
+                        result = self.tcp_sessions.receive(session_id, body.get("tcp_session_id", ""), body.get("timeout", 1), body.get("max_bytes", 8192))
+                    elif action == "tcp-status":
+                        result = self.tcp_sessions.status(session_id, body.get("tcp_session_id", ""))
+                    elif action == "tcp-close":
+                        result = self.tcp_sessions.close(session_id, body.get("tcp_session_id", ""))
+                    else:
+                        self._write_json(400, {"success": False, "status": "unsupported", "operation": action}); return
+                    self._record_network_event(session_id, {"operation": action, **{k: v for k, v in result.items() if k in {"status", "status_code", "url", "bytes_sent", "bytes_received", "tcp_session_id"}}})
+                    self._write_json(200, result)
             except ScopeError as error:
                 self._write_json(403, {"success": False, "status": "scope_blocked", "error": str(error)})
-            except KeyError:
-                self._write_json(404, {"success": False, "status": "missing_tcp_session", "error": "TCP session not found"})
+            except KeyError as error:
+                status = "missing_session" if error.args == ("session not found",) else "missing_tcp_session"
+                message = "Session not found or expired" if status == "missing_session" else "TCP session not found"
+                self._write_json(404, {"success": False, "status": status, "error": message})
             except (ValueError, TypeError) as error:
                 self._write_json(400, {"success": False, "status": "invalid_arguments", "error": str(error)[:300]})
             except TimeoutError:
@@ -286,21 +285,23 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             if body is None:
                 return
             try:
-                saved = self.sessions.save(str(body.get("session_id", "")), "local", str(body.get("filename", "challenge.zip")), body.get("content", ""))
-                workspace = self.sessions.workspace_for(str(body.get("session_id", "")), "local")
-                archive_path = workspace / saved["filename"]
-                report = inspect_challenge_archive(archive_path, workspace / (Path(str(saved["filename"])).stem + "_extracted"))
-                report_name = Path(str(saved["filename"])).stem + "_recon.json"
-                self.sessions.save(str(body.get("session_id", "")), "local", report_name, base64.b64encode(json.dumps(report, indent=2).encode()).decode())
-                challenge = ChallengeContext(
-                    challenge_id=str(uuid.uuid4()),
-                    original_files=[saved["filename"]],
-                    extracted_files=[str(item["path"]) for item in report["files"]],
-                    file_hashes={str(item["path"]): str(item["sha256"]) for item in report["files"]},
-                    reconnaissance=report,
-                    selected_engines=list(report["classification"]),
-                )
-                self.sessions.update_context(str(body.get("session_id", "")), "local", "challenge", challenge.to_dict())
+                session_id = str(body.get("session_id", ""))
+                with self.sessions.operation(session_id, "local") as session:
+                    saved = self.sessions.save(session_id, "local", str(body.get("filename", "challenge.zip")), body.get("content", ""))
+                    workspace = Path(session["workspace"])
+                    archive_path = workspace / saved["filename"]
+                    report = inspect_challenge_archive(archive_path, workspace / (Path(str(saved["filename"])).stem + "_extracted"))
+                    report_name = Path(str(saved["filename"])).stem + "_recon.json"
+                    self.sessions.save(session_id, "local", report_name, base64.b64encode(json.dumps(report, indent=2).encode()).decode())
+                    challenge = ChallengeContext(
+                        challenge_id=str(uuid.uuid4()),
+                        original_files=[saved["filename"]],
+                        extracted_files=[str(item["path"]) for item in report["files"]],
+                        file_hashes={str(item["path"]): str(item["sha256"]) for item in report["files"]},
+                        reconnaissance=report,
+                        selected_engines=list(report["classification"]),
+                    )
+                    self.sessions.update_context(session_id, "local", "challenge", challenge.to_dict())
                 self._write_json(200, {"success": True, "status": "analyzed", "report_artifact": report_name, "report": report})
             except Exception as error:
                 self._session_error(error)
@@ -354,7 +355,17 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
                         self._write_json(403, {"success": False, "status": "scope_blocked",
                             "findings": [], "error": str(error)[:300] or "authorized target scope is required"})
                         return
-                result = run_analysis(operation, parameters, workspace, web_runtime=web_runtime)
+                with self.sessions.operation(session_id, "local") as active_session:
+                    workspace = Path(active_session["workspace"])
+                    if web_runtime:
+                        web_runtime["workspace"] = workspace
+                    result = run_analysis(operation, parameters, workspace, web_runtime=web_runtime)
+            except KeyError as error:
+                if error.args != ("session not found",):
+                    raise
+                self._write_json(404, {"success": False, "status": "missing_session",
+                    "findings": [], "error": "Session not found or expired"})
+                return
             finally:
                 if investigation_event:
                     with self.investigation_lock:
@@ -408,9 +419,9 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             if body is None:
                 return
             session_to_delete = str(body.get("session_id", ""))
+            self._cancel_session_work(session_to_delete)
             deleted = self.sessions.delete(session_to_delete, "local")
             if deleted:
-                self._cancel_session_work(session_to_delete)
                 self.browser_manager.close_session(session_to_delete)
                 self.tcp_sessions.close_session(session_to_delete)
                 self.network_limiter.clear(session_to_delete)
@@ -456,18 +467,20 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             if spec is None:
                 self._write_json(200, self.engine.run(operation, body.get("parameters", {})))
                 return
-            workspace = None
             if spec.input_parameter:
                 session_id = body.get("session_id")
                 if not isinstance(session_id, str) or not session_id:
                     self._write_json(400, {"success": False, "status": "workspace_required", "error": "File analysis operations require an authenticated session_id"})
                     return
                 try:
-                    workspace = self.sessions.workspace_for(session_id, "local")
+                    with self.sessions.operation(session_id, "local") as session:
+                        result = self.engine.run(operation, body.get("parameters", {}),
+                            workspace_root=Path(session["workspace"]))
                 except KeyError:
                     self._write_json(404, {"success": False, "status": "missing_session", "error": "Session not found or expired"})
                     return
-            result = self.engine.run(operation, body.get("parameters", {}), workspace_root=workspace)
+            else:
+                result = self.engine.run(operation, body.get("parameters", {}))
             self._write_json(200, result)
         except (ValueError, json.JSONDecodeError):
             self._write_json(400, {"error": "Invalid JSON request"})
@@ -511,19 +524,19 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             self._write_json(400, {"success": False, "status": "invalid_arguments",
                 "error": "Nmap parameters must be an object"})
             return
-        record = self.sessions.get(session_id, "local")
-        if not record:
+        try:
+            with self.sessions.operation(session_id, "local") as record:
+                scope = TargetScope.parse(record["context"].get("target_scope"))
+                self.network_limiter.check(session_id)
+                result = self.engine.run("nmap.scan", parameters, authorization_scope=scope)
+        except KeyError:
             self._write_json(404, {"success": False, "status": "missing_session",
                 "error": "Session not found or expired"})
             return
-        try:
-            scope = TargetScope.parse(record["context"].get("target_scope"))
-            self.network_limiter.check(session_id)
         except (ScopeError, TypeError, ValueError) as error:
             self._write_json(403, {"success": False, "status": "scope_blocked",
                 "error": str(error) or "an explicit authorized target scope is required"})
             return
-        result = self.engine.run("nmap.scan", parameters, authorization_scope=scope)
         status_code = 403 if result.get("status") == "scope_blocked" else 200
         self._write_json(status_code, result)
 

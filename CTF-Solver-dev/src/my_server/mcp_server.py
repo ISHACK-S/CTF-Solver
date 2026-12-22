@@ -15,14 +15,17 @@ import requests
 from mcp.server.fastmcp import FastMCP
 from ctf_solver.credentials import load_or_create_token
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        logging.StreamHandler(sys.stdout)
-    ]
-)
+def _configure_logging(debug: bool = False) -> None:
+    """Route server diagnostics to stderr, never MCP stdio protocol stdout."""
+    logging.basicConfig(
+        level=logging.DEBUG if debug else logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        handlers=[logging.StreamHandler(sys.stderr)],
+        force=True,
+    )
+
+
+_configure_logging()
 logger = logging.getLogger(__name__)
 
 # Default configuration
@@ -61,6 +64,7 @@ class KaliToolsClient:
             response = requests.get(f"{self.server_url}/{path}", timeout=self.timeout, headers=self._headers())
             return response.json()
         except requests.exceptions.RequestException as error:
+            logger.error("Execution service GET failed for %s: %s", endpoint, error)
             return {"success": False, "status": "service_error", "error": str(error)}
 
     def safe_post(self, endpoint: str, json_data: Dict[str, Any]) -> Dict[str, Any]:
@@ -94,13 +98,15 @@ class KaliToolsClient:
             response = requests.post(f"{self.server_url}/{path}", json=json_data, timeout=self.timeout, headers=self._headers())
             return response.json()
         except requests.exceptions.RequestException as error:
+            logger.error("Execution service POST failed for %s: %s", endpoint, error)
             return {"success": False, "status": "service_error", "error": str(error)}
 
     def _headers(self) -> Dict[str, str]:
         token_path = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "CTF-Solver" / "service.token"
         try:
             token = load_or_create_token(token_path)
-        except OSError:
+        except OSError as error:
+            logger.error("Unable to load MCP service token: %s", error)
             token = ""
         return {"Authorization": f"Bearer {token}"} if token else {}
 
@@ -137,8 +143,10 @@ class KaliToolsClient:
                 timeout=min(self.timeout, 45), headers=self._headers())
             return response.json()
         except requests.exceptions.RequestException as error:
+            logger.error("Scoped execution service call failed for %s: %s", endpoint, type(error).__name__)
             return {"success": False, "status": "service_error", "error": type(error).__name__}
         except ValueError:
+            logger.error("Scoped execution service returned invalid JSON for %s", endpoint)
             return {"success": False, "status": "service_error", "error": "Execution service returned invalid JSON"}
     
     def check_health(self) -> Dict[str, Any]:
@@ -160,6 +168,7 @@ def setup_mcp_server(kali_client: KaliToolsClient) -> FastMCP:
     Returns:
         Configured FastMCP instance
     """
+    _configure_logging()
     mcp = FastMCP("ctf-solver-windows")
     
     @mcp.tool(annotations={
@@ -3080,9 +3089,14 @@ def create_server(config: dict = None) -> FastMCP:
     # Set up and return the MCP server
     return setup_mcp_server(kali_client)
 
+class StderrArgumentParser(argparse.ArgumentParser):
+    def print_help(self, file=None):
+        super().print_help(file=sys.stderr)
+
+
 def parse_args():
     """Parse command line arguments."""
-    parser = argparse.ArgumentParser(description="Run the Kali MCP Client")
+    parser = StderrArgumentParser(description="Run the Kali MCP Client")
     parser.add_argument("--server", type=str,
                       default=os.environ.get("CTF_EXECUTION_SERVICE_URL", DEFAULT_EXECUTION_SERVICE),
                       help=f"Execution service URL (default: {DEFAULT_EXECUTION_SERVICE})")
@@ -3102,10 +3116,8 @@ def parse_args():
 def main():
     """Main entry point for the MCP server."""
     args = parse_args()
-
-    # Configure logging based on debug flag
+    _configure_logging(args.debug)
     if args.debug:
-        logger.setLevel(logging.DEBUG)
         logger.debug("Debug logging enabled")
 
     # Initialize the Kali Tools client
