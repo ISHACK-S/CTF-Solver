@@ -538,69 +538,999 @@ def _transformation_candidates(data: bytes, source_name: str,
     return recovered, hypotheses
 
 
-def analyze_disassembly_output(output: str, source_name: str) -> dict[str, Any]:
-    """Extract heuristic function and validation clues from a bounded disassembly."""
-    functions = []
-    call_edges = []
-    instructions = []
+def _detect_disassembly_architecture(output: str) -> str:
+    lowered = output.lower()
+    if "elf64-x86-64" in lowered or "x86-64" in lowered:
+        return "x86-64"
+    if "elf32-i386" in lowered or "intel 80386" in lowered:
+        return "x86"
+    if "aarch64" in lowered:
+        return "AArch64"
+    if "arm" in lowered:
+        return "ARM"
+    return "unknown_or_malformed"
+
+
+def _detect_loop_candidates(branch_edges: list[dict[str, Any]],
+                            basic_blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    block_addresses = {block["address"] for block in basic_blocks}
+    loops = []
+    for edge in branch_edges:
+        if edge["to"] in block_addresses and edge["from"] in block_addresses:
+            try:
+                backward = int(edge["to"], 16) <= int(edge["from"], 16)
+            except ValueError:
+                backward = False
+            if backward:
+                loops.append({
+                    "header": edge["to"], "back_edge_from": edge["from"],
+                    "conditional": edge["conditional"], "evidence": "backward direct branch",
+                })
+                if len(loops) >= 256:
+                    break
+    return loops
+
+
+def _parse_rodata_bytes(output: str) -> list[dict[str, Any]]:
+    blocks: list[dict[str, Any]] = []
+    current_offset: int | None = None
+    current = bytearray()
+    for line in output.splitlines():
+        match = re.match(r"^\s*([0-9a-fA-F]+)\s+((?:[0-9a-fA-F]{2,8}\s+)+)", line)
+        if not match:
+            if current and current_offset is not None:
+                blocks.append({"offset": current_offset, "bytes": bytes(current)})
+                current = bytearray()
+                current_offset = None
+            continue
+        offset = int(match.group(1), 16)
+        if current and current_offset is not None and offset != current_offset + len(current):
+            blocks.append({"offset": current_offset, "bytes": bytes(current)})
+            current = bytearray()
+        if not current:
+            current_offset = offset
+        for token in re.findall(r"[0-9a-fA-F]{2}", match.group(2)):
+            current.append(int(token, 16))
+            if len(current) >= 4096:
+                blocks.append({"offset": current_offset, "bytes": bytes(current)})
+                current = bytearray()
+                current_offset = offset + len(current)
+    if current and current_offset is not None:
+        blocks.append({"offset": current_offset, "bytes": bytes(current)})
+    return blocks
+
+
+def _parse_immediate_values(instructions: list[dict[str, Any]],
+                            mnemonics: set[str]) -> dict[str, set[int]]:
+    values: dict[str, set[int]] = {mnemonic: set() for mnemonic in mnemonics}
+    for instruction in instructions:
+        mnemonic = {
+            "xorl": "xor", "pxor": "pxor", "addl": "add", "subl": "sub",
+            "subb": "sub", "adcl": "adc", "sbbl": "sbb",
+            "andl": "and", "orl": "or", "imull": "imul",
+        }.get(instruction["mnemonic"], instruction["mnemonic"])
+        if mnemonic not in mnemonics:
+            continue
+        for raw in re.findall(r"(?:\$|^|[^0-9A-Za-z])(?:0x)?([0-9a-fA-F]+)\b",
+                              instruction["operands"]):
+            try:
+                value = int(raw, 16) & 0xff
+            except ValueError:
+                continue
+            values[mnemonic].add(value)
+    return values
+
+
+UNKNOWN_VALUE = "unknown"
+
+
+def _normalize_register(token: str) -> str:
+    token = token.strip().lower().replace("%", "")
+    aliases = {
+        "eax": "rax", "ebx": "rbx", "ecx": "rcx", "edx": "rdx",
+        "esi": "rsi", "edi": "rdi", "ebp": "rbp", "esp": "rsp",
+        "r8d": "r8", "r9d": "r9", "r10d": "r10", "r11d": "r11",
+        "r12d": "r12", "r13d": "r13", "r14d": "r14", "r15d": "r15",
+        "ax": "rax", "bx": "rbx", "cx": "rcx", "dx": "rdx",
+        "si": "rsi", "di": "rdi", "bp": "rbp", "sp": "rsp",
+        "al": "rax", "bl": "rbx", "cl": "rcx", "dl": "rdx",
+        "ah": "rax", "bh": "rbx", "ch": "rcx", "dh": "rdx",
+    }
+    return aliases.get(token, token)
+
+
+def _register_width(token: str) -> int:
+    raw = token.lower().replace("%", "")
+    if raw in {"rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp"} or re.fullmatch(r"r(?:8|9|10|11|12|13|14|15)", raw):
+        return 64
+    if raw in {"eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp"} or re.fullmatch(r"r(?:8|9|10|11|12|13|14|15)d", raw):
+        return 32
+    if raw in {"ax", "bx", "cx", "dx", "si", "di", "bp", "sp"}:
+        return 16
+    if raw in {"al", "bl", "cl", "dl", "sil", "dil", "bpl", "spl"} or re.fullmatch(r"r(?:8|9|10|11|12|13|14|15)b", raw):
+        return 8
+    return 64
+
+
+def _split_operands(text: str) -> list[str]:
+    depth = 0
+    result: list[str] = []
+    current: list[str] = []
+    for char in text:
+        if char in "[(":
+            depth += 1
+        elif char in "])":
+            depth = max(0, depth - 1)
+        if char == "," and depth == 0:
+            result.append("".join(current).strip())
+            current = []
+        else:
+            current.append(char)
+    if current:
+        result.append("".join(current).strip())
+    return [item for item in result if item]
+
+
+def _parse_immediate(operand: str) -> int | None:
+    operand = operand.strip().replace("%", "")
+    match = re.search(r"(?<![0-9A-Za-z])(?:0x([0-9a-fA-F]+)|(-?\d+)|\$0x([0-9a-fA-F]+)|\$(\-?\d+))",
+                      operand)
+    if not match:
+        return None
+    raw = next((item for item in match.groups() if item is not None), None)
+    if raw is None:
+        return None
+    try:
+        if match.group(1) or match.group(3):
+            return int(raw, 16)
+        return int(raw, 10)
+    except ValueError:
+        return None
+
+
+def _known_state(value: int, width: int, origin: str,
+                 address: str, operations: list[dict[str, Any]] | None = None,
+                 dependencies: list[str] | None = None) -> dict[str, Any]:
+    mask = (1 << width) - 1
+    return {"known": True, "value": value & mask, "width": width,
+            "origin": origin, "address": address,
+            "operations": operations or [],
+            "dependencies": dependencies or []}
+
+
+def _unknown_state(width: int = 64, origin: str = "unknown",
+                   address: str = "") -> dict[str, Any]:
+    return {"known": False, "value": None, "width": width,
+            "origin": origin, "address": address,
+            "operations": [], "dependencies": []}
+
+
+def _register_from_operand(operand: str) -> str | None:
+    operand = operand.strip()
+    match = re.search(r"(?:^|[,+\s])(?:%)?(r(?:8|9|10|11|12|13|14|15)d?|[a-z]+)",
+                      operand)
+    if match:
+        candidate = match.group(1).lower()
+        if candidate in {"eax", "ebx", "ecx", "edx", "esi", "edi", "ebp", "esp",
+                         "rax", "rbx", "rcx", "rdx", "rsi", "rdi", "rbp", "rsp",
+                         "ax", "bx", "cx", "dx", "si", "di", "bp", "sp",
+                         "al", "bl", "cl", "dl", "sil", "dil", "bpl", "spl"} or re.fullmatch(r"r(?:8|9|10|11|12|13|14|15)(?:d|b)?", candidate):
+            return _normalize_register(candidate)
+    return None
+
+
+def _stack_location(operand: str) -> str | None:
+    match = re.search(r"-?(?:0x[0-9a-fA-F]+|\d+)\(%([re]?[a-z0-9]+)\)", operand)
+    if match:
+        return f"{_normalize_register(match.group(1))}:{match.group(0).split('(')[0]}"
+    if re.search(r"\(%([re]?[a-z0-9]+)\)", operand):
+        base = re.search(r"\(%([re]?[a-z0-9]+)\)", operand)
+        return f"{_normalize_register(base.group(1))}:0"
+    return None
+
+
+def _input_origin_hypotheses(instructions: list[dict[str, Any]],
+                             call_edges: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    hypotheses: list[dict[str, Any]] = []
+    input_calls = re.compile(r"(?i)(scanf|fgets|gets|read|getline|argv|strcmp|strncmp|memcmp)")
+    for edge in call_edges:
+        if input_calls.search(edge["callee"]):
+            kind = "input_source" if re.search(r"(?i)(scanf|fgets|gets|read|getline|argv)", edge["callee"]) else "comparison_routine"
+            hypotheses.append({
+                "kind": kind, "evidence": f"direct call to {edge['callee']}",
+                "address": edge["address"], "caller": edge["caller"],
+                "confidence": .9 if kind == "input_source" else .7,
+            })
+    parameter_registers = []
+    for function in sorted({item["function"] for item in instructions}, key=str):
+        rows = [item for item in instructions if item["function"] == function]
+        first_addresses = [item["address_hex"] for item in rows[:8]]
+        for register in ("rcx", "rdi"):
+            references = [item["address_hex"] for item in rows
+                          if _register_from_operand(item["operands"]) == register]
+            if references:
+                parameter_registers.append(register)
+                hypotheses.append({
+                    "kind": "function_parameter",
+                    "evidence": f"{register} is referenced in function {function}",
+                    "address": references[0], "caller": function,
+                    "confidence": .55,
+                })
+                break
+    hypotheses.sort(key=lambda item: (-item["confidence"], item["address"], item["kind"]))
+    return hypotheses[:128]
+
+
+def _track_register_and_memory(instructions: list[dict[str, Any]]) -> dict[str, Any]:
+    """Linear bounded constant propagation with explicit unknown and merge states."""
+    registers: dict[str, dict[str, Any]] = {}
+    memory: dict[str, dict[str, Any]] = {}
+    assignments: list[dict[str, Any]] = []
+    overwritten: list[dict[str, Any]] = []
+    unresolved: list[dict[str, Any]] = []
+    merge_conflicts: list[dict[str, Any]] = []
+
+    for instruction in instructions[:20000]:
+        mnemonic = instruction["mnemonic"]
+        operands = _split_operands(instruction["operands"])
+        if mnemonic in {"mov", "movl", "movq", "movw", "movb", "movzx", "movsx",
+                        "movzbl", "movzwl", "movsbl", "movswl"} and len(operands) >= 2:
+            source, destination = operands[0], operands[1]
+            dest_register = _register_from_operand(destination)
+            dest_stack = _stack_location(destination)
+            immediate = _parse_immediate(source)
+            source_register = _register_from_operand(source)
+            source_stack = _stack_location(source)
+            state = _unknown_state(_register_width(destination),
+                                   "unknown", instruction["address_hex"])
+            if immediate is not None:
+                state = _known_state(immediate, _register_width(destination),
+                                     "immediate", instruction["address_hex"],
+                                     [{"address": instruction["address_hex"], "operation": "observed_immediate",
+                                       "value": immediate}],
+                                     [instruction["address_hex"]])
+            elif source_register and source_register in registers:
+                previous = registers[source_register]
+                state = dict(previous)
+                state["address"] = instruction["address_hex"]
+                state["dependencies"] = previous["dependencies"] + [instruction["address_hex"]]
+                state["operations"] = previous["operations"] + [
+                    {"address": instruction["address_hex"], "operation": "register_copy",
+                     "source": source_register, "destination": dest_register or dest_stack}
+                ]
+            elif source_stack and source_stack in memory:
+                state = dict(memory[source_stack])
+                state["address"] = instruction["address_hex"]
+                state["dependencies"] = state["dependencies"] + [instruction["address_hex"]]
+            if dest_register:
+                if dest_register in registers:
+                    overwritten.append({"address": instruction["address_hex"],
+                                        "location": dest_register,
+                                        "previous": registers[dest_register]})
+                registers[dest_register] = state
+            elif dest_stack:
+                memory[dest_stack] = state
+            assignments.append({"address": instruction["address_hex"],
+                                "destination": dest_register or dest_stack,
+                                "state": state})
+            continue
+
+        if mnemonic == "lea" and len(operands) >= 2:
+            destination = operands[1]
+            dest_register = _register_from_operand(destination)
+            source = operands[0]
+            if dest_register:
+                state = _unknown_state(_register_width(destination), "memory_address",
+                                       instruction["address_hex"])
+                state["operations"] = [{"address": instruction["address_hex"],
+                                        "operation": "lea_address",
+                                        "expression": source}]
+                registers[dest_register] = state
+            continue
+
+        normalized_mnemonic = {
+            "xorl": "xor", "addl": "add", "subl": "sub",
+            "andl": "and", "orl": "or", "imull": "imul",
+            "shll": "shl", "shrl": "shr", "sall": "sal",
+            "sarl": "sar", "roll": "rol", "rorl": "ror",
+        }.get(mnemonic, mnemonic)
+        if normalized_mnemonic in {"xor", "add", "sub", "adc", "sbb", "and", "or",
+                                   "imul", "mul", "shl", "shr", "sal", "sar",
+                                   "rol", "ror"} and len(operands) >= 2:
+            mnemonic = normalized_mnemonic
+            destination = operands[1] if mnemonic in {"imul", "mul"} and len(operands) >= 2 else operands[-1]
+            source = operands[0]
+            dest_register = _register_from_operand(destination)
+            dest_stack = _stack_location(destination)
+            if dest_register:
+                base = registers.get(dest_register, _unknown_state(_register_width(destination),
+                                                                   "unknown",
+                                                                   instruction["address_hex"]))
+                source_state = base
+                immediate = _parse_immediate(source)
+                source_register = _register_from_operand(source)
+                if immediate is not None:
+                    source_state = _known_state(immediate, _register_width(source),
+                                               "immediate", instruction["address_hex"])
+                elif source_register and source_register in registers:
+                    source_state = registers[source_register]
+                width = _register_width(destination)
+                result = _unknown_state(width, "transformed",
+                                        instruction["address_hex"])
+                if base["known"] and source_state["known"]:
+                    left, right = base["value"], source_state["value"]
+                    mask = (1 << width) - 1
+                    operation_result = {
+                        "xor": left ^ right,
+                        "add": (left + right) & mask,
+                        "adc": (left + right) & mask,
+                        "sub": (left - right) & mask,
+                        "sbb": (left - right) & mask,
+                        "and": left & right,
+                        "or": left | right,
+                        "imul": (left * right) & mask,
+                        "mul": (left * right) & mask,
+                        "shl": (left << (right & 63)) & mask,
+                        "sal": (left << (right & 63)) & mask,
+                        "shr": (left >> (right & 63)) & mask,
+                        "sar": (left >> (right & 63)) & mask,
+                        "rol": 0,
+                        "ror": 0,
+                    }.get(mnemonic, 0)
+                    if mnemonic == "rol":
+                        amount = right & (width - 1)
+                        operation_result = ((left << amount) | (left >> (width - amount))) & mask if amount else left
+                    elif mnemonic == "ror":
+                        amount = right & (width - 1)
+                        operation_result = ((left >> amount) | (left << (width - amount))) & mask if amount else left
+                    result = _known_state(operation_result, width, "transformed",
+                                          instruction["address_hex"],
+                                          base["operations"] + source_state["operations"] + [
+                                              {"address": instruction["address_hex"],
+                                               "operation": mnemonic,
+                                               "operand": source}
+                                          ],
+                                          base["dependencies"] + source_state["dependencies"])
+                else:
+                    result["operations"] = [{"address": instruction["address_hex"],
+                                             "operation": mnemonic,
+                                             "operand": source,
+                                             "resolved": False}]
+                    unresolved.append({"address": instruction["address_hex"],
+                                       "location": dest_register,
+                                       "mnemonic": mnemonic,
+                                       "operand": source})
+                registers[dest_register] = result
+            continue
+
+        if mnemonic in {"cmp", "test", "cmps", "scas"}:
+            unresolved.append({"address": instruction["address_hex"],
+                               "mnemonic": mnemonic,
+                               "operands": operands,
+                               "kind": "comparison"})
+
+    current_register_snapshot = {key: dict(value) for key, value in registers.items()}
+    return {
+        "registers": current_register_snapshot,
+        "memory": memory,
+        "assignments": assignments[:4096],
+        "overwritten_locations": overwritten[:4096],
+        "unresolved_operations": unresolved[:4096],
+        "merge_conflicts": merge_conflicts,
+        "unknown_state": UNKNOWN_VALUE,
+        "instruction_count": len(instructions),
+        "status": "bounded_linear_tracking",
+    }
+
+
+def _backward_slices(instructions: list[dict[str, Any]],
+                     branch_edges: list[dict[str, Any]],
+                     input_hypotheses: list[dict[str, Any]],
+                     max_slices: int = 256,
+                     max_depth: int = 32) -> list[dict[str, Any]]:
+    slices: list[dict[str, Any]] = []
+    input_addresses = {item["address"] for item in input_hypotheses}
+    comparisons = {"cmp", "cmpl", "cmpb", "cmpw", "test", "testl", "testb", "testw",
+                   "cmps", "scas", "comisd", "comiss",
+                   "ucomisd", "ucomiss"}
+    comparison_instructions = [item for item in instructions
+                               if item["mnemonic"] in comparisons][:max_slices]
+    for comparison in comparison_instructions:
+        operands = _split_operands(comparison["operands"])
+        if not operands:
+            continue
+        index = next((index for index, item in enumerate(instructions)
+                      if item["address"] == comparison["address"]), None)
+        if index is None:
+            continue
+        preceding = instructions[max(0, index - max_depth):index]
+        chain: list[dict[str, Any]] = []
+        operand_sources: list[dict[str, Any]] = []
+        relevant_registers: set[str] = set()
+        for operand in operands:
+            register = _register_from_operand(operand)
+            stack = _stack_location(operand)
+            immediate = _parse_immediate(operand)
+            operand_sources.append({
+                "operand": operand[:240],
+                "register": register,
+                "stack_location": stack,
+                "immediate": immediate,
+                "kind": "immediate" if immediate is not None else
+                        "register" if register else "memory" if stack else "unknown",
+            })
+            if register:
+                relevant_registers.add(register)
+
+        for earlier in reversed(preceding):
+            earlier_operands = _split_operands(earlier["operands"])
+            earlier_destination = (earlier_operands[-1] if earlier_operands
+                                   else "")
+            earlier_register = _register_from_operand(earlier_destination)
+            earlier_stack = _stack_location(earlier_destination)
+            referenced = any(register in earlier["operands"] for register in relevant_registers)
+            if earlier_register in relevant_registers or earlier_stack or referenced:
+                chain.append({
+                    "address": earlier["address_hex"],
+                    "mnemonic": earlier["mnemonic"],
+                    "operands": earlier["operands"][:240],
+                    "status": "observed_instruction",
+                })
+                if earlier_register:
+                    source_register = (_register_from_operand(earlier_operands[0])
+                                       if earlier_operands else None)
+                    if source_register:
+                        relevant_registers.add(source_register)
+                for operand in earlier_operands:
+                    register = _register_from_operand(operand)
+                    if register:
+                        relevant_registers.add(register)
+            if len(chain) >= max_depth:
+                break
+
+        transforms = [
+            {"address": item["address"], "operation": item["mnemonic"],
+             "operands": item["operands"], "status": "observed_instruction"}
+            for item in chain
+            if item["mnemonic"] in {"xor", "xorl", "add", "addl", "sub", "subl",
+                                    "and", "andl", "or", "orl", "imul", "imull",
+                                    "shl", "shll", "shr", "shrl", "sar", "sarl",
+                                    "rol", "roll", "ror", "rorl"}
+        ]
+        branch_rows = [edge for edge in branch_edges
+                       if edge["from"] == comparison["address_hex"]
+                       or int(edge["from"], 16) in range(comparison["address"] + 1,
+                                                         comparison["address"] + 20)]
+        input_dependent = bool(input_addresses) or any(
+            register in {"rcx", "rdi", "rsi", "rdx", "eax", "rax"}
+            for register in relevant_registers
+        )
+        unresolved = []
+        if not chain:
+            unresolved.append("no preceding instructions could be tied to compared operands")
+        if not transforms:
+            unresolved.append("no supported transformation instructions in dependency chain")
+        slices.append({
+            "comparison_address": comparison["address_hex"],
+            "function": comparison["function"],
+            "mnemonic": comparison["mnemonic"],
+            "compared_operands": operand_sources,
+            "dependency_chain": list(reversed(chain))[:max_depth],
+            "transformations": transforms,
+            "input_dependent": input_dependent,
+            "input_origin_evidence": input_hypotheses[:16],
+            "influenced_branches": branch_rows[:16],
+            "resolved_depth": len(chain),
+            "unresolved": unresolved,
+            "status": "partial_slice" if unresolved else "bounded_slice",
+        })
+    return slices
+
+
+def _detect_constant_merge_conflicts(instructions: list[dict[str, Any]],
+                                     branch_edges: list[dict[str, Any]],
+                                     max_conflicts: int = 256) -> list[dict[str, Any]]:
+    conflicts: list[dict[str, Any]] = []
+    address_index = {item["address"]: index for index, item in enumerate(instructions)}
+    for edge in branch_edges:
+        if not edge["conditional"]:
+            continue
+        source = int(edge["from"], 16)
+        target = int(edge["to"], 16)
+        source_index = address_index.get(source)
+        target_index = address_index.get(target)
+        if source_index is None:
+            continue
+        fallthrough_index = source_index + 1
+
+        def assigned_values(start: int) -> dict[str, set[int]]:
+            values: dict[str, set[int]] = {}
+            for row in instructions[start:min(len(instructions), start + 16)]:
+                if row["mnemonic"].startswith("j") or row["mnemonic"] in {"ret", "retq"}:
+                    break
+                operands = _split_operands(row["operands"])
+                if len(operands) >= 2 and row["mnemonic"] in {
+                        "mov", "movl", "movq", "movw", "movb",
+                        "movzbl", "movzwl", "movsbl", "movswl"}:
+                    immediate = _parse_immediate(operands[0])
+                    register = _register_from_operand(operands[1])
+                    stack = _stack_location(operands[1])
+                    location = register or stack
+                    if immediate is not None and location:
+                        values.setdefault(location, set()).add(immediate)
+            return values
+
+        fallthrough = assigned_values(fallthrough_index)
+        target_values = assigned_values(target_index) if target_index is not None else {}
+        for register in fallthrough.keys() & target_values.keys():
+            if fallthrough[register] != target_values[register]:
+                conflicts.append({
+                    "branch_from": edge["from"], "branch_target": edge["to"],
+                    "register": register,
+                    "fallthrough_values": sorted(fallthrough[register])[:16],
+                    "target_values": sorted(target_values[register])[:16],
+                    "status": "conflicting_known_values",
+                })
+                if len(conflicts) >= max_conflicts:
+                    return conflicts
+    return conflicts
+
+def _disassembly_transformation_reconstruction(
+        instructions: list[dict[str, Any]]) -> dict[str, Any]:
+    families: dict[str, list[dict[str, Any]]] = {}
+    family_names = {
+        "xor": "xor", "pxor": "xor", "add": "addition", "adc": "addition",
+        "sub": "subtraction", "sbb": "subtraction", "rol": "rotate_left",
+        "ror": "rotate_right", "shl": "shift_left", "sal": "shift_left",
+        "shr": "shift_right", "sar": "arithmetic_shift_right",
+        "imul": "multiplication", "mul": "multiplication", "and": "bitwise_and",
+        "or": "bitwise_or", "not": "bitwise_not", "movzx": "lookup_or_extension",
+        "movsx": "lookup_or_sign_extension", "movzbl": "lookup_or_extension",
+        "movzwl": "lookup_or_extension", "movsbl": "lookup_or_sign_extension",
+        "movswl": "lookup_or_sign_extension",
+    }
+    for instruction in instructions:
+        family = family_names.get(instruction["mnemonic"])
+        if family:
+            families.setdefault(family, []).append({
+                "address": instruction["address_hex"],
+                "function": instruction["function"],
+                "operands": instruction["operands"],
+            })
+    sequences: list[dict[str, Any]] = []
+    by_function: dict[str, list[dict[str, Any]]] = {}
+    for instruction in instructions:
+        by_function.setdefault(instruction["function"], []).append(instruction)
+    for function, rows in by_function.items():
+        sequence = []
+        for instruction in rows:
+            family = family_names.get(instruction["mnemonic"])
+            if family:
+                sequence.append({"family": family, "address": instruction["address_hex"],
+                                 "operands": instruction["operands"]})
+                if len(sequence) >= 32:
+                    break
+        if len(sequence) >= 2:
+            sequences.append({"function": function, "sequence": sequence,
+                              "certainty": "partial",
+                              "reason": "Repeated or adjacent static instruction evidence only"})
+    return {
+        "families": {name: rows[:256] for name, rows in families.items()},
+        "ordered_hypothesized_sequences": sequences[:128],
+        "lookup_table_evidence": [
+            {"address": instruction["address_hex"], "function": instruction["function"],
+             "operands": instruction["operands"]}
+            for instruction in instructions
+            if instruction["mnemonic"] in {"movzx", "movsx", "movzbl", "movzwl",
+                                           "movsbl", "movswl"}
+            and re.search(r"(?:\b\w+\+\w+\b|\[[^\]]*\+[^]]*\]|\([^)]*[,)]*%[^)]*\))",
+                          instruction["operands"])
+        ][:128],
+        "uncertainty": "A complete algorithm is not claimed without supported data-flow and memory modeling",
+    }
+
+
+def _disassembly_candidates(output: str, instructions: list[dict[str, Any]],
+                            candidate_verifier_sha256: str | None) -> list[dict[str, Any]]:
+    rodata = _parse_rodata_bytes(output)
+    if not rodata:
+        return []
+    mnemonic_values = _parse_immediate_values(
+        instructions, {"xor", "pxor", "add", "adc", "sub", "sbb",
+                       "rol", "ror", "shl", "shr", "sar"})
+    candidates: dict[str, dict[str, Any]] = {}
+
+    def collect(data: bytes, offset: int, transformation: str,
+                parameters: dict[str, int]) -> None:
+        for match in FLAG_BYTES.finditer(data):
+            value = match.group().decode("ascii", "replace")
+            verification_status = "unverified"
+            if candidate_verifier_sha256 and re.fullmatch(r"[0-9a-fA-F]{64}",
+                                                          candidate_verifier_sha256):
+                if hashlib.sha256(value.encode("utf-8")).hexdigest() == candidate_verifier_sha256.lower():
+                    verification_status = "challenge-verified"
+            candidates.setdefault(value, {
+                "value": value, "source_file": "disassembly",
+                "confidence": .72,
+                "analysis_method": "disassembly_constant_transformation_recovery",
+                "transformation": transformation,
+                "parameters": parameters,
+                "offset": offset + match.start(),
+                "verification_status": verification_status,
+            })
+
+    for block in rodata:
+        data = block["bytes"]
+        for key in mnemonic_values["xor"] | mnemonic_values["pxor"]:
+            collect(bytes(value ^ key for value in data), block["offset"],
+                    "single_byte_xor", {"key": key})
+        xor_keys = mnemonic_values["xor"] | mnemonic_values["pxor"]
+        add_keys = (mnemonic_values["add"] | mnemonic_values["adc"]
+                    | mnemonic_values["sub"] | mnemonic_values["sbb"])
+        if xor_keys and add_keys:
+            for xor_key in xor_keys:
+                for add_key in add_keys:
+                    collect(bytes(((value - add_key) & 0xff) ^ xor_key for value in data),
+                            block["offset"], "xor_then_add",
+                            {"xor_key": xor_key, "add_key": add_key,
+                             "inverse_order": "subtract_add_then_xor"})
+                    collect(bytes(((value ^ xor_key) - add_key) & 0xff for value in data),
+                            block["offset"], "add_then_xor",
+                            {"xor_key": xor_key, "add_key": add_key,
+                             "inverse_order": "xor_then_subtract"})
+        for key in mnemonic_values["add"] | mnemonic_values["adc"]:
+            collect(bytes((value - key) & 0xff for value in data), block["offset"],
+                    "byte_subtraction", {"key": key})
+            collect(bytes((value + key) & 0xff for value in data), block["offset"],
+                    "byte_addition", {"key": key})
+        for key in mnemonic_values["sub"] | mnemonic_values["sbb"]:
+            collect(bytes((value + key) & 0xff for value in data), block["offset"],
+                    "byte_subtraction", {"key": key})
+            collect(bytes((value - key) & 0xff for value in data), block["offset"],
+                    "byte_addition", {"key": key})
+        for amount in range(1, 8):
+            collect(bytes(((value >> amount) | (value << (8 - amount))) & 0xff for value in data),
+                    block["offset"], "rotate_left", {"bits": amount})
+            collect(bytes(((value << amount) | (value >> (8 - amount))) & 0xff for value in data),
+                    block["offset"], "rotate_right", {"bits": amount})
+    return list(candidates.values())[:512]
+
+
+def analyze_readelf_symbols(output: str, source_name: str) -> dict[str, Any]:
+    """Parse readelf symbol and entry-point text without loading the target."""
+    symbols: list[dict[str, Any]] = []
+    imports: list[dict[str, Any]] = []
+    exports: list[dict[str, Any]] = []
+    entry_match = re.search(r"Entry point address:\s*(0x[0-9a-fA-F]+|\d+)",
+                            output)
+    for line in output.splitlines()[:20000]:
+        match = re.match(
+            r"^\s*\d+:\s*([0-9a-fA-F]+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s*(.*)$",
+            line,
+        )
+        if not match:
+            continue
+        address = int(match.group(1), 16)
+        size = int(match.group(2))
+        symbol_type, binding, visibility, section = (
+            match.group(3), match.group(4), match.group(5), match.group(6)
+        )
+        name = match.group(7).strip()[:160]
+        if not name:
+            continue
+        item = {"address": f"{address:x}", "size": size, "type": symbol_type,
+                "binding": binding, "visibility": visibility, "section": section,
+                "name": name, "kind": "symbol_backed"}
+        symbols.append(item)
+        if section == "UND":
+            imports.append(item)
+        elif binding in {"GLOBAL", "WEAK"}:
+            exports.append(item)
+    return {
+        "success": True, "status": "analyzed", "engine": "reverse_engineering",
+        "entry_point": entry_match.group(1) if entry_match else None,
+        "symbols": symbols[:8192], "imports": imports[:4096], "exports": exports[:4096],
+        "symbol_count": len(symbols), "import_count": len(imports), "export_count": len(exports),
+        "source_file": source_name, "static_only": True,
+        "complete_symbol_inventory": len(symbols) < 8192,
+    }
+
+
+def analyze_disassembly_output(output: str, source_name: str,
+                               candidate_verifier_sha256: str | None = None) -> dict[str, Any]:
+    """Build bounded function and CFG evidence from x86/x86-64 objdump output."""
+    functions: list[dict[str, Any]] = []
+    instructions: list[dict[str, Any]] = []
+    call_edges: list[dict[str, Any]] = []
     current_function = ""
+    function_start: int | None = None
+
     for line in output.splitlines()[:20000]:
         symbol = re.match(r"^\s*([0-9a-fA-F]+)\s+<([^>]+)>:\s*$", line)
         if symbol:
+            if function_start is not None and instructions:
+                for item in reversed(functions):
+                    if item["address"] == function_start:
+                        item["instruction_count"] = sum(
+                            instruction["function"] == item["name"] for instruction in instructions
+                        )
+                        break
             current_function = symbol.group(2)[:160]
+            function_start = int(symbol.group(1), 16)
             if len(functions) < 1000:
-                functions.append({"address": int(symbol.group(1), 16), "name": current_function})
+                functions.append({
+                    "address": function_start, "name": current_function,
+                    "kind": "symbol_backed", "size": None, "instruction_count": 0,
+                })
             continue
+
         instruction = re.match(
-            r"^\s*([0-9a-fA-F]+):\s+(?:(?:[0-9a-fA-F]{2})\s+)+([A-Za-z][A-Za-z0-9.]*)\s*(.*?)\s*$",
+            r"^\s*([0-9a-fA-F]+):\s+(?:(?:[0-9a-fA-F]{2,4})\s+)+([A-Za-z][A-Za-z0-9.]*)\s*(.*?)\s*$",
             line,
         )
         if not instruction:
             continue
+        address = int(instruction.group(1), 16)
         mnemonic = instruction.group(2).lower()
         operands = instruction.group(3)[:240]
-        instructions.append({"function": current_function, "address": instruction.group(1),
-                             "mnemonic": mnemonic, "operands": operands})
+        item = {"function": current_function or "unnamed_region", "address": address,
+                "address_hex": f"{address:x}", "mnemonic": mnemonic, "operands": operands}
+        instructions.append(item)
         if mnemonic in {"call", "callq", "bl", "blr"}:
             target = re.search(r"<([^>]+)>", operands)
             if target and len(call_edges) < 2000:
-                call_edges.append({"caller": current_function, "callee": target.group(1)[:160]})
-    transformation_mnemonics = {"xor", "add", "sub", "rol", "ror", "shl", "shr", "sar",
-                                 "imul", "mul", "and", "or", "not", "bswap"}
-    transformations = []
-    for index, instruction in enumerate(instructions):
+                call_edges.append({"caller": current_function or "unnamed_region",
+                                   "callee": target.group(1)[:160],
+                                   "address": f"{address:x}", "kind": "direct_symbol"})
+
+    # Conservative symbol boundaries and unnamed entries reached by direct calls/branches.
+    for index, function in enumerate(functions):
+        later = functions[index + 1]["address"] if index + 1 < len(functions) else None
+        contained = [instruction["address"] for instruction in instructions
+                     if instruction["function"] == function["name"]]
+        function["instruction_count"] = len(contained)
+        if later is not None and later > function["address"]:
+            function["size"] = later - function["address"]
+
+    direct_targets: set[int] = set()
+    conditional_mnemonics = {"je", "jne", "jz", "jnz", "ja", "jae", "jb", "jbe",
+                             "jg", "jge", "jl", "jle", "js", "jns", "jo", "jno",
+                             "jp", "jnp", "jc", "jnc", "loop", "loope", "loopne"}
+    branch_edges: list[dict[str, Any]] = []
+    for instruction in instructions:
         mnemonic = instruction["mnemonic"]
-        if mnemonic in transformation_mnemonics and len(transformations) < 256:
-            transformations.append({"function": instruction["function"],
-                                    "address": instruction["address"],
-                                    "mnemonic": mnemonic, "operands": instruction["operands"]})
-    validation_names = [item["name"] for item in functions
-                        if re.search(r"(?i)(flag|check|valid|verify|password|auth|serial|license)", item["name"])]
-    comparison_ops = [item for item in instructions if item["mnemonic"] in {"cmp", "test", "cmps", "scas"}]
+        if mnemonic.startswith("j") or mnemonic in {"b", "br", "blt", "bgt", "ble", "bge",
+                                                     "beq", "bne", "cbz", "cbnz", "tbz", "tbnz"}:
+            target_match = re.match(r"(?:0x)?([0-9a-fA-F]+)\b", instruction["operands"].strip())
+            if target_match:
+                target = int(target_match.group(1), 16)
+                direct_targets.add(target)
+                branch_edges.append({"from": instruction["address_hex"], "to": f"{target:x}",
+                                     "conditional": mnemonic in conditional_mnemonics,
+                                     "mnemonic": mnemonic})
+
+    block_starts: set[int] = set()
+    for function in functions:
+        block_starts.add(function["address"])
+    block_starts.update(direct_targets)
+    for index, instruction in enumerate(instructions):
+        if (instruction["mnemonic"].startswith("j") or instruction["mnemonic"] in conditional_mnemonics
+                or instruction["mnemonic"] in {"ret", "retq"}):
+            next_address = instructions[index + 1]["address"] if index + 1 < len(instructions) else None
+            if next_address is not None:
+                block_starts.add(next_address)
+
+    basic_blocks: list[dict[str, Any]] = []
+    grouped: dict[int, list[dict[str, Any]]] = {}
+    for instruction in instructions:
+        nearest = max((start for start in block_starts if start <= instruction["address"]), default=None)
+        if nearest is not None:
+            grouped.setdefault(nearest, []).append(instruction)
+    for start in sorted(grouped):
+        rows = grouped[start]
+        successors: list[str] = []
+        if rows:
+            last = rows[-1]
+            for edge in branch_edges:
+                if edge["from"] == last["address_hex"]:
+                    successors.append(edge["to"])
+            if (not successors and not last["mnemonic"].startswith("j")
+                    and last["mnemonic"] not in {"ret", "retq"}
+                    and len(rows) < 10000):
+                successors.append(f"{rows[-1]['address'] + 1:x}")
+        basic_blocks.append({"address": f"{start:x}",
+                             "instruction_count": len(rows),
+                             "successors": successors[:16],
+                             "complete": False})
+
+    call_edges = call_edges[:2000]
+    transformation_mnemonics = {"xor", "pxor", "add", "sub", "adc", "sbb", "rol", "ror",
+                                "shl", "shr", "sal", "sar", "imul", "mul", "and", "or", "not",
+                                "bswap", "movzx", "movsx", "movzbl", "movzwl",
+                                "movsbl", "movswl"}
+    transformations = []
+    for instruction in instructions:
+        mnemonic = instruction["mnemonic"]
+        if mnemonic in transformation_mnemonics:
+            transformations.append({
+                "function": instruction["function"], "address": instruction["address_hex"],
+                "mnemonic": mnemonic, "operands": instruction["operands"],
+            })
+            if len(transformations) >= 256:
+                break
+
+    comparison_ops = [instruction for instruction in instructions
+                      if instruction["mnemonic"] in {"cmp", "cmpl", "cmpb", "cmpw",
+                                                       "test", "testl", "testb", "testw",
+                                                       "cmps", "scas",
+                                                       "comisd", "comiss", "ucomisd", "ucomiss"}]
+    names = [item["name"] for item in functions]
+    validation_names = [name for name in names
+                        if re.search(r"(?i)(flag|check|valid|verify|password|auth|serial|license)", name)]
+    success_failure_refs = [
+        instruction for instruction in instructions
+        if re.search(r"(?i)(success|correct|password|flag|incorrect|wrong|failure|failed|invalid)",
+                     instruction["operands"])
+    ]
+    ranked_hypotheses: list[dict[str, Any]] = []
+    for function in functions:
+        name = function["name"]
+        function_instructions = [instruction for instruction in instructions
+                                 if instruction["function"] == name]
+        comparisons = [instruction for instruction in function_instructions
+                       if instruction["mnemonic"] in {"cmp", "cmpl", "cmpb", "cmpw",
+                                                      "test", "testl", "testb", "testw",
+                                                      "cmps", "scas"}]
+        transforms = [instruction for instruction in function_instructions
+                      if instruction["mnemonic"] in transformation_mnemonics]
+        calls = [edge for edge in call_edges if edge["caller"] == name]
+        score = 0
+        reasons = []
+        if re.search(r"(?i)(flag|check|valid|verify|password|auth|serial|license)", name):
+            score += 35
+            reasons.append("validation-related symbol name")
+        if comparisons:
+            score += 25 + min(15, len(comparisons) * 5)
+            reasons.append("comparison instructions")
+        if transforms:
+            score += 15 + min(15, len(transforms) * 3)
+            reasons.append("repeated transformation instructions")
+        if calls:
+            score += 10
+            reasons.append("direct function calls")
+        if any(re.search(r"(?i)(strcmp|strncmp|memcmp|memcmp|strlen|read|scanf|gets)",
+                          edge["callee"]) for edge in calls):
+            score += 25
+            reasons.append("input or comparison library call")
+        if score:
+            ranked_hypotheses.append({
+                "function": name, "address": f"{function['address']:x}",
+                "score": min(100, score), "kind": "validation_hypothesis",
+                "evidence": reasons,
+                "comparison_addresses": [item["address_hex"] for item in comparisons[:64]],
+                "transformation_addresses": [item["address_hex"] for item in transforms[:64]],
+                "direct_calls": [edge["callee"] for edge in calls[:64]],
+                "uncertainty": "Heuristic ranking; indirect calls and stripped code may invalidate the hypothesis",
+            })
+    ranked_hypotheses.sort(key=lambda item: (-item["score"], int(item["address"], 16), item["function"]))
+
+    inferred_functions = [
+        {"address": f"{target:x}", "name": f"unnamed_block_{target:x}",
+         "kind": "heuristic_region", "size": None,
+         "instruction_count": sum(instruction["address"] == target for instruction in instructions)}
+        for target in sorted(direct_targets)[:512]
+        if not any(function["address"] == target for function in functions)
+    ]
+
+    reconstruction = _disassembly_transformation_reconstruction(instructions)
+    candidates = _disassembly_candidates(output, instructions,
+                                         candidate_verifier_sha256)
+    constant_tracking = _track_register_and_memory(instructions)
+    merge_conflicts = _detect_constant_merge_conflicts(instructions, branch_edges)
+    input_origins = _input_origin_hypotheses(instructions, call_edges)
+    backward_slices = _backward_slices(instructions, branch_edges, input_origins)
+    data_flow = {
+        "status": "bounded_linear_and_slice_analysis",
+        "register_tracking": {
+            "registers": constant_tracking["registers"],
+            "assignments": constant_tracking["assignments"][:4096],
+            "overwritten_locations": constant_tracking["overwritten_locations"][:4096],
+            "unresolved_operations": constant_tracking["unresolved_operations"][:4096],
+            "unknown_state": constant_tracking["unknown_state"],
+            "instruction_count": constant_tracking["instruction_count"],
+        },
+        "stack_tracking": {
+            "memory_locations": constant_tracking["memory"],
+            "status": "bounded_stack_and_memory_tracking",
+        },
+        "constant_propagation": {
+            "known_register_values": {
+                name: value["value"] for name, value in constant_tracking["registers"].items()
+                if value["known"]
+            },
+            "merge_conflicts": merge_conflicts,
+            "status": "conservative",
+        },
+        "input_origins": input_origins,
+        "backward_slices": backward_slices,
+        "limits": {
+            "max_instructions": 20000,
+            "max_slice_depth": 32,
+            "max_basic_blocks": 2048,
+            "unsupported": ["full alias analysis", "heap modeling",
+                            "indirect branch resolution", "floating-point data flow"],
+        },
+    }
+    reconstruction["evidence_backed_status"] = (
+        "supported" if (backward_slices and any(slice_row["transformations"]
+                                                for slice_row in backward_slices))
+        else "partial"
+    )
+    reconstruction["data_flow"] = data_flow
     evidence = {
+        "architecture": _detect_disassembly_architecture(output),
         "function_count": len(functions), "functions": functions[:256],
+        "symbol_backed_functions": functions[:256],
+        "heuristically_inferred_functions": inferred_functions,
         "heuristic_call_edges": call_edges[:512], "complete_call_graph": False,
+        "control_flow": {
+            "basic_blocks": basic_blocks[:2048], "branch_edges": branch_edges[:2048],
+            "loop_candidates": _detect_loop_candidates(branch_edges, basic_blocks),
+            "complete": False,
+            "limitations": ["Indirect branches are not resolved",
+                            "Blocks are bounded to recognized x86/x86-64 and direct branches",
+                            "Stripped binaries may have incomplete symbol boundaries"],
+        },
         "validation_function_candidates": validation_names[:128],
+        "ranked_validation_hypotheses": ranked_hypotheses[:128],
         "comparison_instruction_count": len(comparison_ops),
         "comparison_instructions": comparison_ops[:128],
+        "success_failure_references": [
+            {"address": item["address_hex"], "operands": item["operands"]}
+            for item in success_failure_refs[:128]
+        ],
         "transformation_instructions": transformations,
         "recognized_transformation_families": sorted({item["mnemonic"] for item in transformations}),
+        "transformation_reconstruction": reconstruction,
         "instruction_count": len(instructions),
         "static_only": True,
+        "candidate_count": len(candidates),
+        "data_flow": data_flow,
     }
-    relevant = bool(validation_names or transformations or comparison_ops)
+    relevant = bool(functions or transformations or comparison_ops or candidates)
     if not relevant:
         return {"success": True, "status": "analyzed", "findings": [],
-                "capabilities": {"function_discovery": bool(functions), "call_graph": False},
+                "function_inventory": functions + inferred_functions,
+                "control_flow": evidence["control_flow"],
+                "validation_hypotheses": ranked_hypotheses,
+                "transformation_reconstruction": reconstruction,
+                "candidate_flags": candidates,
+                "architecture": evidence["architecture"],
+                "data_flow": data_flow,
+                "input_origin_hypotheses": input_origins,
+                "backward_slices": backward_slices,
+                "constant_propagation": data_flow["constant_propagation"],
+                "capabilities": {"function_discovery": bool(functions), "call_graph": False,
+                                 "control_flow": True, "decompilation": False},
                 "verification_status": "unverified"}
     finding = make_finding(
-        "Extracted heuristic function, comparison, and transformation clues from disassembly",
-        evidence, source_name, "static_disassembly_pattern_scan", .7,
-        "Review candidate validation routines and transformation chains; heuristics are not decompilation",
+        "Reconstructed bounded static functions, control-flow hints, and validation evidence",
+        evidence, source_name, "static_disassembly_control_flow_reconstruction", .78,
+        "Review ranked validation routines and independently verify reconstructed candidates",
     ).to_dict()
     return {"success": True, "status": "analyzed", "findings": [finding],
-            "capabilities": {"function_discovery": bool(functions), "call_graph": False,
-                             "validation_routine_candidates": bool(validation_names)},
+            "function_inventory": functions + inferred_functions,
+            "control_flow": evidence["control_flow"],
+            "validation_hypotheses": ranked_hypotheses,
+            "transformation_reconstruction": reconstruction,
+            "candidate_flags": candidates,
+            "data_flow": data_flow,
+            "input_origin_hypotheses": input_origins,
+            "backward_slices": backward_slices,
+            "constant_propagation": data_flow["constant_propagation"],
+            "capabilities": {"function_discovery": bool(functions), "call_graph": bool(call_edges),
+                             "control_flow": True, "validation_routine_ranking": True,
+                             "decompilation": False},
             "verification_status": "unverified"}
 
 

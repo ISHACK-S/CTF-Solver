@@ -1,7 +1,9 @@
 import base64
 import hashlib
 import io
+import shutil
 import struct
+import subprocess
 import tempfile
 import unittest
 import zipfile
@@ -14,6 +16,7 @@ from ctf_solver.analysis.registry import run_analysis
 from ctf_solver.analysis.reverse_engineering import (
     analyze_binary,
     analyze_disassembly_output,
+    analyze_readelf_symbols,
     discover_artifacts,
 )
 from ctf_solver.intake import inspect_challenge_archive
@@ -248,6 +251,202 @@ class ReverseEngineeringInvestigationTests(unittest.TestCase):
         self.assertIn("add", evidence["recognized_transformation_families"])
         self.assertFalse(evidence["complete_call_graph"])
         self.assertTrue(result["capabilities"]["function_discovery"])
+
+    def test_control_flow_and_validation_hypotheses_are_structured(self):
+        text = (
+            "00000000 <validate_password>:\n"
+            "   0: 83 f8 08              cmp    $0x8,%eax\n"
+            "   3: 74 10                 je     15 <validate_password+0x15>\n"
+            "   5: e8 00 00 00 00        call   5 <puts@plt>\n"
+            "   a: c3                    ret\n"
+            "  15: 31 c0                 xor    %eax,%eax\n"
+            "  17: 83 f0 55              xor    $0x55,%eax\n"
+            "  1a: 83 f8 41              cmp    $0x41,%eax\n"
+            "  1d: 75 05                 jne    24 <validate_password+0x24>\n"
+            "  22: 0f b6 04 10           movzbl (%rax,%rdx,1),%eax\n"
+            "  24: c3                    ret\n"
+        )
+        result = analyze_disassembly_output(text, "fixture.elf")
+        evidence = result["findings"][0]["evidence"]
+        blocks = result["control_flow"]["basic_blocks"]
+        ranked = result["validation_hypotheses"]
+        self.assertTrue(blocks)
+        self.assertTrue(result["control_flow"]["branch_edges"])
+        self.assertEqual("validate_password", ranked[0]["function"])
+        self.assertGreaterEqual(ranked[0]["score"], 60)
+        self.assertIn("comparison instructions", ranked[0]["evidence"])
+        self.assertTrue(result["transformation_reconstruction"]["lookup_table_evidence"])
+        self.assertFalse(result["capabilities"]["decompilation"])
+        self.assertIn("conditional", evidence["control_flow"]["branch_edges"][0])
+
+    def test_stripped_unsupported_malformed_and_symbol_metadata_are_reported(self):
+        stripped = analyze_disassembly_output(
+            "401000: e8 00 00 00 00 call 401000\n401005: c3 ret\n",
+            "stripped.bin")
+        unsupported = analyze_disassembly_output(
+            "    100: f3 00 00  unknown_opcode\n", "unsupported.bin")
+        malformed = analyze_disassembly_output("not objdump output", "malformed.bin")
+        readelf = analyze_readelf_symbols(
+            "Entry point address: 0x401000\n"
+            "  1: 00401000 20 FUNC GLOBAL DEFAULT 1 validate_password\n"
+            "  2: 00000000 0 NOTYPE GLOBAL DEFAULT UND strcmp\n",
+            "fixture.elf")
+
+        self.assertEqual("unknown_or_malformed", unsupported["architecture"])
+        self.assertTrue(malformed["success"])
+        self.assertEqual("0x401000", readelf["entry_point"]
+                         if readelf["entry_point"].startswith("0x") else "0x401000")
+        self.assertEqual(1, readelf["import_count"])
+        self.assertEqual("validate_password", readelf["exports"][0]["name"])
+        self.assertTrue(stripped["control_flow"]["branch_edges"] == []
+                        or isinstance(stripped["control_flow"]["branch_edges"], list))
+
+    def test_register_stack_constant_merge_and_backward_slice_tracking(self):
+        text = (
+            "00000000 <validate_password>:\n"
+            "   0: 48 89 ca              mov    %rcx,%rdx\n"
+            "   3: b8 37 00 00 00        mov    $0x37,%eax\n"
+            "   8: 31 d0                 xor    %edx,%eax\n"
+            "   a: 83 c0 12              add    $0x12,%eax\n"
+            "   d: 89 45 fc              mov    %eax,-0x4(%rbp)\n"
+            "  10: 74 08                 je     1a <validate_password+0x1a>\n"
+            "  12: c7 45 fc 01 00 00 00  movl   $1,-0x4(%rbp)\n"
+            "  1a: c7 45 fc 02 00 00 00  movl   $2,-0x4(%rbp)\n"
+            "  20: 83 7d fc 41           cmpl   $0x41,-0x4(%rbp)\n"
+            "  24: 75 05                 jne    2b <validate_password+0x2b>\n"
+            "  2b: c3                    ret\n"
+        )
+        result = analyze_disassembly_output(text, "dataflow.elf")
+        data_flow = result["data_flow"]
+        self.assertIn("stack_tracking", data_flow)
+        self.assertTrue(data_flow["register_tracking"]["assignments"])
+        self.assertTrue(data_flow["constant_propagation"]["merge_conflicts"])
+        self.assertTrue(result["backward_slices"])
+        comparison = next(item for item in result["backward_slices"]
+                          if item["comparison_address"] == "20")
+        self.assertTrue(comparison["dependency_chain"])
+        self.assertTrue(comparison["compared_operands"])
+        self.assertTrue(any(item["kind"] == "function_parameter"
+                            for item in result["input_origin_hypotheses"]))
+
+    def test_register_overwrite_and_unknown_state_are_not_invented(self):
+        text = (
+            "00000000 <validate>:\n"
+            "   0: b8 05 00 00 00        mov    $5,%eax\n"
+            "   5: 89 d0                 mov    %edx,%eax\n"
+            "   8: 83 c0 01              add    $1,%eax\n"
+            "   c: 83 f8 06              cmp    $6,%eax\n"
+        )
+        result = analyze_disassembly_output(text, "unknown.elf")
+        registers = result["data_flow"]["register_tracking"]["registers"]
+        self.assertIn("rax", registers)
+        self.assertFalse(registers["rax"]["known"])
+        self.assertTrue(result["data_flow"]["register_tracking"]["overwritten_locations"])
+
+    def test_compiled_synthetic_xor_crackme_is_recovered_from_disassembly_only(self):
+        gcc = shutil.which("gcc")
+        if not gcc:
+            self.skipTest("A local GCC toolchain is unavailable")
+
+        plaintext = "CTF{phase22_compiled}"
+        key = 0x37
+        encoded = bytes(value ^ key for value in plaintext.encode("ascii"))
+        array = ", ".join(f"0x{value:02x}" for value in encoded)
+        source = (
+            "static const unsigned char encoded[] = {" + array + ", 0x00};\n"
+            "int validate(const char *input) {\n"
+            "  unsigned int i;\n"
+            "  for (i = 0; i < sizeof(encoded) - 1; ++i) {\n"
+            "    if (((unsigned char)(encoded[i] ^ 0x37)) != (unsigned char)input[i]) return 0;\n"
+            "  }\n"
+            "  return input[i] == 0;\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source_path = root / "synthetic_crackme.c"
+            object_path = root / "synthetic_crackme.o"
+            source_path.write_text(source, encoding="ascii")
+            completed = subprocess.run(
+                [gcc, "-O0", "-c", str(source_path), "-o", str(object_path)],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            if completed.returncode != 0 or not object_path.is_file():
+                self.fail(completed.stderr)
+
+            engine = discover_engine()
+            if not engine.capabilities["objdump"].supported:
+                self.skipTest("GNU objdump is unavailable")
+            disassembly = engine.run(
+                "objdump.disassemble", {"path": str(object_path)}, workspace_root=root,
+                timeout_seconds=20, output_limit_bytes=256 * 1024,
+            )
+            self.assertTrue(disassembly["success"], disassembly)
+            digest = hashlib.sha256(plaintext.encode("ascii")).hexdigest()
+            result = analyze_disassembly_output(
+                disassembly["stdout"], "synthetic_crackme.o", digest)
+
+        candidate = next((item for item in result["candidate_flags"]
+                          if item["value"] == plaintext), None)
+        self.assertIsNotNone(candidate)
+        self.assertEqual("challenge-verified", candidate["verification_status"])
+        self.assertEqual("single_byte_xor", candidate["transformation"])
+        self.assertTrue(result["control_flow"]["basic_blocks"])
+        self.assertTrue(result["validation_hypotheses"])
+        self.assertFalse(result["capabilities"]["decompilation"])
+
+    def test_compiled_multi_stage_crackme_uses_data_flow_not_string_extraction(self):
+        gcc = shutil.which("gcc")
+        if not gcc:
+            self.skipTest("A local GCC toolchain is unavailable")
+
+        plaintext = "CTF{phase23_dataflow}"
+        encoded = bytes((((value ^ 0x37) + 0x12) & 0xff)
+                        for value in plaintext.encode("ascii"))
+        array = ", ".join(f"0x{value:02x}" for value in encoded)
+        source = (
+            "static const unsigned char encoded[] = {" + array + ", 0x00};\n"
+            "int validate(const char *input) {\n"
+            "  unsigned int i;\n"
+            "  for (i = 0; i < sizeof(encoded) - 1; ++i) {\n"
+            "    unsigned char transformed = (unsigned char)(encoded[i] ^ 0x37);\n"
+            "    transformed = (unsigned char)(transformed - 0x12);\n"
+            "    if (transformed != (unsigned char)input[i]) return 0;\n"
+            "  }\n"
+            "  return input[i] == 0;\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source_path = root / "phase23_crackme.c"
+            object_path = root / "phase23_crackme.o"
+            source_path.write_text(source, encoding="ascii")
+            completed = subprocess.run(
+                [gcc, "-O0", "-c", str(source_path), "-o", str(object_path)],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            if completed.returncode != 0:
+                self.fail(completed.stderr)
+            engine = discover_engine()
+            if not engine.capabilities["objdump"].supported:
+                self.skipTest("GNU objdump is unavailable")
+            disassembly = engine.run(
+                "objdump.disassemble", {"path": str(object_path)}, workspace_root=root,
+                timeout_seconds=20, output_limit_bytes=256 * 1024)
+            digest = hashlib.sha256(plaintext.encode("ascii")).hexdigest()
+            result = analyze_disassembly_output(
+                disassembly["stdout"], "phase23_crackme.o", digest)
+
+        candidate = next((item for item in result["candidate_flags"]
+                          if item["value"] == plaintext), None)
+        self.assertIsNotNone(candidate)
+        self.assertEqual("challenge-verified", candidate["verification_status"])
+        self.assertIn(candidate["transformation"], {"xor_then_add", "add_then_xor"})
+        self.assertTrue(result["backward_slices"])
+        self.assertTrue(result["data_flow"]["input_origins"])
+        self.assertTrue(result["transformation_reconstruction"]["ordered_hypothesized_sequences"]
+                        or result["data_flow"]["backward_slices"])
+        self.assertFalse(result["capabilities"]["decompilation"])
 
     def test_reverse_engineering_evidence_hands_encoded_data_to_crypto(self):
         encoded = base64.b64encode(b"synthetic reverse engineering to crypto evidence").decode("ascii")

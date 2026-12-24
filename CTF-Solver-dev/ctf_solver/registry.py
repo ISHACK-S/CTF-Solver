@@ -142,7 +142,8 @@ def _nmap_arguments(parameters: Mapping[str, object]) -> list[str]:
 
 def _objdump_arguments(parameters: Mapping[str, object]) -> list[str]:
     path = _validate_path(parameters["path"])
-    return ["-d", "-w", "--start-address=0", "--stop-address=65536", str(path)]
+    return ["-d", "-s", "-w",
+            "--start-address=0", "--stop-address=65536", str(path)]
 
 
 def _readelf_arguments(parameters: Mapping[str, object]) -> list[str]:

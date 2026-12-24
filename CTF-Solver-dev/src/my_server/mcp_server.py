@@ -714,9 +714,12 @@ def setup_mcp_server(kali_client: KaliToolsClient) -> FastMCP:
         return kali_client.run_analysis(session_id, "reverse_engineering.bash_recon", {"filename": filename})
 
     @mcp.tool()
-    def disassemble_ctf_artifact(session_id: str, filename: str) -> Dict[str, Any]:
-        """Run a locally validated GNU objdump over a session-owned binary, bounded to the first 64 KiB and a 20-second process limit; the challenge file is parsed, never executed."""
-        return kali_client.run_analysis(session_id, "reverse_engineering.disassemble", {"filename": filename})
+    def disassemble_ctf_artifact(session_id: str, filename: str,
+                                 candidate_verifier_sha256: Optional[str] = None) -> Dict[str, Any]:
+        """Run bounded GNU objdump/readelf static reconstruction; optionally verify recovered candidates with a caller-supplied SHA-256 digest. The challenge binary is parsed, never executed."""
+        return kali_client.run_analysis(session_id, "reverse_engineering.disassemble",
+                                        {"filename": filename,
+                                         "candidate_verifier_sha256": candidate_verifier_sha256})
 
     @mcp.tool()
     def analyze_pwn_artifact(session_id: str, filename: str) -> Dict[str, Any]:

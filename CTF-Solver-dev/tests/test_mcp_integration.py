@@ -198,6 +198,13 @@ class McpRuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("unverified",hid_diff["verification_status"])
             disassembly = _tool_json(await client.call_tool("disassemble_ctf_artifact", {"session_id":session_id,"filename":"synthetic_ctf_extracted/sample.exe"}))
             self.assertTrue(disassembly["success"],disassembly)
+            self.assertIn("function_inventory", disassembly)
+            self.assertIn("control_flow", disassembly)
+            self.assertIn("validation_hypotheses", disassembly)
+            self.assertIn("transformation_reconstruction", disassembly)
+            self.assertIn("data_flow", disassembly)
+            self.assertIn("backward_slices", disassembly)
+            self.assertIn("constant_propagation", disassembly)
             context = _tool_json(await client.call_tool("get_challenge_context", {"session_id": session_id}))
             saved_context = context["challenge_context"]
             self.assertTrue(saved_context["findings"])

@@ -16,7 +16,12 @@ from .crypto.prng import analyze_lcg_xor
 from .crypto.modern import inspect_modern_crypto
 from .crypto.source import inspect_crypto_source
 from .orchestrator import analyze_challenge
-from .reverse_engineering import analyze_binary, analyze_disassembly_output, discover_artifacts
+from .reverse_engineering import (
+    analyze_binary,
+    analyze_disassembly_output,
+    analyze_readelf_symbols,
+    discover_artifacts,
+)
 from .pwn import analyze_pwn
 from .web import analyze_web, analyze_web_evidence
 from .misc import analyze_misc
@@ -218,7 +223,9 @@ def run_analysis(operation: str, parameters: dict[str, Any], workspace: Path, *,
             clean_args = {key: value for key, value in args.items() if not key.startswith("_")}
             if step == "reverse_engineering.disassemble":
                 return _analyze_disassembly(clean_args, workspace, execution_engine,
-                    args.get("_remaining_seconds"), args.get("_output_limit_bytes"), args.get("_cancellation_event"))
+                    args.get("_remaining_seconds"), args.get("_output_limit_bytes"),
+                    args.get("_cancellation_event"),
+                    args.get("_candidate_verifier_sha256"))
             if step == "reverse_engineering.bash_recon":
                 filename = clean_args.get("filename")
                 if not isinstance(filename, str):
@@ -255,7 +262,11 @@ def run_analysis(operation: str, parameters: dict[str, Any], workspace: Path, *,
             return {"success": False, "status": "invalid_arguments", "findings": [], "error": str(error)}
         if operation == "reverse_engineering.disassemble":
             from ..registry import discover_engine
-            return _analyze_disassembly(parameters, workspace, discover_engine())
+            return _analyze_disassembly(parameters, workspace, discover_engine(),
+                                        parameters.get("_remaining_seconds"),
+                                        parameters.get("_output_limit_bytes"),
+                                        parameters.get("_cancellation_event"),
+                                        parameters.get("candidate_verifier_sha256"))
         if operation == "reverse_engineering.native_tools":
             return _analyze_native_binary_tools(path, filename, workspace)
         if operation == "reverse_engineering.bash_recon":
@@ -278,7 +289,8 @@ def run_analysis(operation: str, parameters: dict[str, Any], workspace: Path, *,
 
 def _analyze_disassembly(parameters: dict[str, Any], workspace: Path, engine: Any,
                          remaining_seconds: object = None, output_limit_bytes: object = None,
-                         cancellation_event: Any = None) -> dict[str, Any]:
+                         cancellation_event: Any = None,
+                         candidate_verifier_sha256: str | None = None) -> dict[str, Any]:
     filename = parameters.get("filename")
     if not isinstance(filename, str):
         return {"success": False, "status": "invalid_arguments", "engine": "reverse_engineering", "findings": [], "error": "filename is required"}
@@ -300,11 +312,39 @@ def _analyze_disassembly(parameters: dict[str, Any], workspace: Path, engine: An
         {"tool": "objdump", "version": probe.get("stdout", "").splitlines()[0] if probe.get("stdout") else "version probe passed",
          "output": result.get("stdout", "")[:200000], "range": {"start": 0, "stop": 65536}},
         filename, "objdump_static_disassembly", .95, "Use the listing to trace relevant functions; output is not a verified solution").to_dict()
-    interpreted = analyze_disassembly_output(str(result.get("stdout", "")), filename)
+    interpreted = analyze_disassembly_output(str(result.get("stdout", "")), filename,
+                                             candidate_verifier_sha256)
+    symbol_inventory: dict[str, Any] | None = None
+    readelf_capability = engine.capabilities.get("readelf")
+    if readelf_capability and readelf_capability.supported:
+        readelf_result = engine.run("readelf.inspect", {"path": str(path)}, workspace_root=workspace,
+                                    cancellation_event=cancellation_event)
+        if readelf_result.get("success"):
+            symbol_inventory = analyze_readelf_symbols(
+                str(readelf_result.get("stdout", "")), filename)
     findings = [finding, *interpreted.get("findings", [])]
+    candidate_flags = interpreted.get("candidate_flags", [])
+    if candidate_verifier_sha256:
+        for candidate in candidate_flags:
+            if candidate.get("verification_status") == "challenge-verified":
+                candidate["challenge_verifier_verified"] = True
     return {"success": True, "status": "analyzed", "engine": "reverse_engineering", "findings": findings,
+            "function_inventory": interpreted.get("function_inventory", []),
+            "symbol_inventory": symbol_inventory,
+            "control_flow": interpreted.get("control_flow", {}),
+            "validation_hypotheses": interpreted.get("validation_hypotheses", []),
+            "transformation_reconstruction": interpreted.get("transformation_reconstruction", {}),
+            "data_flow": interpreted.get("data_flow", {}),
+            "input_origin_hypotheses": interpreted.get("input_origin_hypotheses", []),
+            "backward_slices": interpreted.get("backward_slices", []),
+            "constant_propagation": interpreted.get("constant_propagation", {}),
+            "candidate_flags": candidate_flags,
             "capabilities": {"disassembly": True, "max_address": 65536,
-                             **interpreted.get("capabilities", {})}, "verification_status": "unverified",
+                             **interpreted.get("capabilities", {})},
+            "verification_status": ("challenge-verified" if candidate_flags
+                                    and any(candidate.get("verification_status") == "challenge-verified"
+                                            for candidate in candidate_flags)
+                                    else "unverified"),
             "tool_execution": {key: result.get(key) for key in ("duration_seconds", "resource_limits", "enforcement", "output_truncated")}}
 
 
