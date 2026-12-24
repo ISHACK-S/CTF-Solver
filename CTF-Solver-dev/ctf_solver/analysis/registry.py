@@ -16,11 +16,17 @@ from .crypto.prng import analyze_lcg_xor
 from .crypto.modern import inspect_modern_crypto
 from .crypto.source import inspect_crypto_source
 from .orchestrator import analyze_challenge
-from .reverse_engineering import analyze_binary
+from .reverse_engineering import (
+    analyze_binary,
+    analyze_disassembly_output,
+    analyze_readelf_symbols,
+    discover_artifacts,
+)
 from .pwn import analyze_pwn
 from .web import analyze_web, analyze_web_evidence
 from .misc import analyze_misc
 from .investigation import run_investigation
+from .models import make_finding
 
 
 ANALYSIS_OPERATIONS = {
@@ -44,8 +50,10 @@ ANALYSIS_OPERATIONS = {
     "analysis.orchestrate": "Bounded multi-engine challenge analysis",
     "analysis.investigate": "Iterative, budgeted evidence-driven challenge investigation",
     "reverse_engineering.file": "Static ELF/PE header and string analysis; no binary execution",
+    "reverse_engineering.inventory": "Recursive bounded artifact inventory and evidence-backed relationships",
     "reverse_engineering.native_tools": "Bounded GNU readelf and strings analysis through the Windows supervisor",
     "reverse_engineering.disassemble": "Optional bounded objdump static disassembly",
+    "reverse_engineering.bash_recon": "Fixed-argument GNU readelf and strings workflow through discovered Bash and the Windows supervisor",
     "pwn.file": "Heuristic source and executable pwn triage; no exploit execution",
     "web.file": "Offline web source, HTML, and JWT payload inspection",
     "web.evidence": "Bounded browser or HTTP response evidence triage",
@@ -53,14 +61,15 @@ ANALYSIS_OPERATIONS = {
 }
 ANALYSIS_OPERATION_POLICIES = {
     name: {
-        "classification": ("external-tool" if name in {"reverse_engineering.disassemble", "reverse_engineering.native_tools"} else
+        "classification": ("external-tool" if name in {"reverse_engineering.disassemble", "reverse_engineering.native_tools", "reverse_engineering.bash_recon"} else
                             "composite" if name in {"analysis.investigate", "forensics.file"} else "internal"),
-        "executable": "objdump" if name == "reverse_engineering.disassemble" else None,
-        "argument_policy": "registered typed operation" if name in {"reverse_engineering.disassemble", "reverse_engineering.native_tools"} else "typed Python parameters",
-        "timeout_seconds": 20 if name in {"reverse_engineering.disassemble", "reverse_engineering.native_tools"} else None,
-        "memory_limit_bytes": 512 * 1024 * 1024 if name in {"reverse_engineering.disassemble", "reverse_engineering.native_tools"} else None,
-        "process_limit": 8 if name in {"reverse_engineering.disassemble", "reverse_engineering.native_tools"} else 0,
-        "output_limit_bytes": 256 * 1024 if name in {"reverse_engineering.disassemble", "reverse_engineering.native_tools"} else None,
+        "executable": ("objdump" if name == "reverse_engineering.disassemble" else
+                       "bash" if name == "reverse_engineering.bash_recon" else None),
+        "argument_policy": "registered typed operation" if name in {"reverse_engineering.disassemble", "reverse_engineering.native_tools", "reverse_engineering.bash_recon"} else "typed Python parameters",
+        "timeout_seconds": 30 if name == "reverse_engineering.bash_recon" else 20 if name in {"reverse_engineering.disassemble", "reverse_engineering.native_tools"} else None,
+        "memory_limit_bytes": 512 * 1024 * 1024 if name in {"reverse_engineering.disassemble", "reverse_engineering.native_tools", "reverse_engineering.bash_recon"} else None,
+        "process_limit": 4 if name == "reverse_engineering.bash_recon" else 8 if name in {"reverse_engineering.disassemble", "reverse_engineering.native_tools"} else 0,
+        "output_limit_bytes": 512 * 1024 if name == "reverse_engineering.bash_recon" else 256 * 1024 if name in {"reverse_engineering.disassemble", "reverse_engineering.native_tools"} else None,
         "workspace_required": True,
         "network_requirement": "explicitly authorized target scope" if name == "analysis.investigate" else "offline",
         "delegated_classifications": ["internal", "external-tool"] if name in {"analysis.investigate", "forensics.file"} else [],
@@ -69,11 +78,16 @@ ANALYSIS_OPERATION_POLICIES = {
     for name in ANALYSIS_OPERATIONS
 }
 UNSUPPORTED_ENGINES = {
-    "android": "APK manifest inspection is not implemented",
+    "android": "Full Android decompilation is unavailable; bounded APK/DEX inventory is provided by Reverse Engineering",
 }
 
 
 def run_analysis(operation: str, parameters: dict[str, Any], workspace: Path, *, web_runtime: dict[str, Any] | None = None) -> dict[str, Any]:
+    if operation == "reverse_engineering.inventory":
+        filenames = parameters.get("filenames")
+        if filenames is not None and (not isinstance(filenames, list) or any(not isinstance(item, str) for item in filenames)):
+            return {"success": False, "status": "invalid_arguments", "error": "filenames must be a list of relative paths"}
+        return discover_artifacts(workspace, filenames)
     if operation == "crypto.plan":
         return inspect_crypto_workspace(workspace, parameters.get("filenames"))
     if operation == "crypto.text":
@@ -195,6 +209,13 @@ def run_analysis(operation: str, parameters: dict[str, Any], workspace: Path, *,
             if step == "reverse_engineering.native_tools":
                 return any(execution_engine.capabilities.get(tool) and execution_engine.capabilities[tool].supported
                            for tool in ("strings", "readelf"))
+            if step == "reverse_engineering.bash_recon":
+                return (execution_engine.capabilities.get("bash") is not None
+                        and execution_engine.capabilities["bash"].supported
+                        and all(execution_engine.capabilities.get(tool)
+                                and execution_engine.capabilities[tool].supported
+                                for tool in ("readelf", "strings"))
+                        and execution_engine.supervisor.capabilities["job_objects"])
             if step != "reverse_engineering.disassemble": return step in ANALYSIS_OPERATIONS
             capability = execution_engine.capabilities.get("objdump")
             return bool(capability and capability.supported and capability.executable and execution_engine.supervisor.capabilities["job_objects"])
@@ -202,10 +223,36 @@ def run_analysis(operation: str, parameters: dict[str, Any], workspace: Path, *,
             clean_args = {key: value for key, value in args.items() if not key.startswith("_")}
             if step == "reverse_engineering.disassemble":
                 return _analyze_disassembly(clean_args, workspace, execution_engine,
-                    args.get("_remaining_seconds"), args.get("_output_limit_bytes"), args.get("_cancellation_event"))
+                    args.get("_remaining_seconds"), args.get("_output_limit_bytes"),
+                    args.get("_cancellation_event"),
+                    args.get("_candidate_verifier_sha256"))
+            if step == "reverse_engineering.bash_recon":
+                filename = clean_args.get("filename")
+                if not isinstance(filename, str):
+                    return {"success": False, "status": "invalid_arguments", "findings": [],
+                            "error": "filename is required"}
+                try:
+                    path = _safe_artifact_path(workspace, filename)
+                except (ValueError, FileNotFoundError) as error:
+                    return {"success": False, "status": "invalid_arguments", "findings": [],
+                            "error": str(error)}
+                return _analyze_bash_recon(path, filename, workspace, execution_engine,
+                    args.get("_remaining_seconds"), args.get("_output_limit_bytes"),
+                    args.get("_cancellation_event"))
+            if step == "reverse_engineering.file" and args.get("_candidate_verifier_sha256"):
+                filename = clean_args.get("filename")
+                if not isinstance(filename, str):
+                    return {"success": False, "status": "invalid_arguments", "findings": [],
+                            "error": "filename is required"}
+                try:
+                    path = _safe_artifact_path(workspace, filename)
+                except (ValueError, FileNotFoundError) as error:
+                    return {"success": False, "status": "invalid_arguments", "findings": [],
+                            "error": str(error)}
+                return analyze_binary(path, filename, args["_candidate_verifier_sha256"])
             return run_analysis(step, clean_args, workspace)
         return run_investigation(workspace, parameters, execute, available, web_runtime=web_runtime)
-    if operation in {"reverse_engineering.file", "reverse_engineering.native_tools", "pwn.file", "web.file", "misc.file", "reverse_engineering.disassemble"}:
+    if operation in {"reverse_engineering.file", "reverse_engineering.native_tools", "reverse_engineering.bash_recon", "pwn.file", "web.file", "misc.file", "reverse_engineering.disassemble"}:
         filename = parameters.get("filename")
         if not isinstance(filename, str):
             return {"success": False, "status": "invalid_arguments", "findings": [], "error": "filename is required"}
@@ -215,9 +262,19 @@ def run_analysis(operation: str, parameters: dict[str, Any], workspace: Path, *,
             return {"success": False, "status": "invalid_arguments", "findings": [], "error": str(error)}
         if operation == "reverse_engineering.disassemble":
             from ..registry import discover_engine
-            return _analyze_disassembly(parameters, workspace, discover_engine())
+            return _analyze_disassembly(parameters, workspace, discover_engine(),
+                                        parameters.get("_remaining_seconds"),
+                                        parameters.get("_output_limit_bytes"),
+                                        parameters.get("_cancellation_event"),
+                                        parameters.get("candidate_verifier_sha256"))
         if operation == "reverse_engineering.native_tools":
             return _analyze_native_binary_tools(path, filename, workspace)
+        if operation == "reverse_engineering.bash_recon":
+            from ..registry import discover_engine
+            return _analyze_bash_recon(path, filename, workspace, discover_engine(),
+                                       parameters.get("_remaining_seconds"),
+                                       parameters.get("_output_limit_bytes"),
+                                       parameters.get("_cancellation_event"))
         analyzer = {"reverse_engineering.file": analyze_binary, "pwn.file": analyze_pwn, "web.file": analyze_web, "misc.file": analyze_misc}[operation]
         if operation == "web.file":
             key=parameters.get("jwt_hs256_key")
@@ -232,7 +289,8 @@ def run_analysis(operation: str, parameters: dict[str, Any], workspace: Path, *,
 
 def _analyze_disassembly(parameters: dict[str, Any], workspace: Path, engine: Any,
                          remaining_seconds: object = None, output_limit_bytes: object = None,
-                         cancellation_event: Any = None) -> dict[str, Any]:
+                         cancellation_event: Any = None,
+                         candidate_verifier_sha256: str | None = None) -> dict[str, Any]:
     filename = parameters.get("filename")
     if not isinstance(filename, str):
         return {"success": False, "status": "invalid_arguments", "engine": "reverse_engineering", "findings": [], "error": "filename is required"}
@@ -254,9 +312,73 @@ def _analyze_disassembly(parameters: dict[str, Any], workspace: Path, engine: An
         {"tool": "objdump", "version": probe.get("stdout", "").splitlines()[0] if probe.get("stdout") else "version probe passed",
          "output": result.get("stdout", "")[:200000], "range": {"start": 0, "stop": 65536}},
         filename, "objdump_static_disassembly", .95, "Use the listing to trace relevant functions; output is not a verified solution").to_dict()
-    return {"success": True, "status": "analyzed", "engine": "reverse_engineering", "findings": [finding],
-            "capabilities": {"disassembly": True, "max_address": 65536}, "verification_status": "unverified",
+    interpreted = analyze_disassembly_output(str(result.get("stdout", "")), filename,
+                                             candidate_verifier_sha256)
+    symbol_inventory: dict[str, Any] | None = None
+    readelf_capability = engine.capabilities.get("readelf")
+    if readelf_capability and readelf_capability.supported:
+        readelf_result = engine.run("readelf.inspect", {"path": str(path)}, workspace_root=workspace,
+                                    cancellation_event=cancellation_event)
+        if readelf_result.get("success"):
+            symbol_inventory = analyze_readelf_symbols(
+                str(readelf_result.get("stdout", "")), filename)
+    findings = [finding, *interpreted.get("findings", [])]
+    candidate_flags = interpreted.get("candidate_flags", [])
+    if candidate_verifier_sha256:
+        for candidate in candidate_flags:
+            if candidate.get("verification_status") == "challenge-verified":
+                candidate["challenge_verifier_verified"] = True
+    return {"success": True, "status": "analyzed", "engine": "reverse_engineering", "findings": findings,
+            "function_inventory": interpreted.get("function_inventory", []),
+            "symbol_inventory": symbol_inventory,
+            "control_flow": interpreted.get("control_flow", {}),
+            "validation_hypotheses": interpreted.get("validation_hypotheses", []),
+            "transformation_reconstruction": interpreted.get("transformation_reconstruction", {}),
+            "data_flow": interpreted.get("data_flow", {}),
+            "input_origin_hypotheses": interpreted.get("input_origin_hypotheses", []),
+            "backward_slices": interpreted.get("backward_slices", []),
+            "constant_propagation": interpreted.get("constant_propagation", {}),
+            "candidate_flags": candidate_flags,
+            "capabilities": {"disassembly": True, "max_address": 65536,
+                             **interpreted.get("capabilities", {})},
+            "verification_status": ("challenge-verified" if candidate_flags
+                                    and any(candidate.get("verification_status") == "challenge-verified"
+                                            for candidate in candidate_flags)
+                                    else "unverified"),
             "tool_execution": {key: result.get(key) for key in ("duration_seconds", "resource_limits", "enforcement", "output_truncated")}}
+
+
+def _analyze_bash_recon(path: Path, filename: str, workspace: Path, engine: Any,
+                        remaining_seconds: object = None, output_limit_bytes: object = None,
+                        cancellation_event: Any = None) -> dict[str, Any]:
+    capability = engine.capabilities.get("bash")
+    if not capability or not capability.supported or not capability.executable:
+        return {"success": False, "status": "unsupported", "engine": "reverse_engineering",
+                "findings": [], "error": capability.reason if capability else "Bash is not registered"}
+    kwargs: dict[str, Any] = {"workspace_root": workspace, "cancellation_event": cancellation_event}
+    if type(remaining_seconds) in (int, float):
+        kwargs["timeout_seconds"] = max(.1, min(30, float(remaining_seconds)))
+    if type(output_limit_bytes) is int:
+        kwargs["output_limit_bytes"] = max(1024, min(512 * 1024, output_limit_bytes))
+    result = engine.run("bash.static_recon", {"path": str(path)}, **kwargs)
+    if not result.get("success"):
+        return {"success": False, "status": result.get("status", "failed"),
+                "engine": "reverse_engineering", "findings": [],
+                "error": "fixed Bash static workflow failed", "tool_result": result}
+    output = str(result.get("stdout", ""))[:200000]
+    finding = make_finding(
+        "Ran fixed GNU readelf and strings analysis sequentially under discovered Bash",
+        {"tool": "bash", "executable": capability.executable, "output": output,
+         "artifact_sha256": __import__("hashlib").sha256(path.read_bytes()).hexdigest(),
+         "command_policy": "fixed script; executable paths and artifact path passed as quoted argv values",
+         "resource_limits": result.get("resource_limits", {}),
+         "output_truncated": result.get("output_truncated", False)},
+        filename, "supervised_bash_static_recon", .9,
+        "Use captured output as static evidence only; challenge code was not executed").to_dict()
+    return {"success": True, "status": "analyzed", "engine": "reverse_engineering",
+            "findings": [finding], "verification_status": "unverified",
+            "tool_execution": {key: result.get(key) for key in
+                               ("duration_seconds", "resource_limits", "enforcement", "output_truncated")}}
 
 
 def _analyze_native_binary_tools(path: Path, filename: str, workspace: Path) -> dict[str, Any]:

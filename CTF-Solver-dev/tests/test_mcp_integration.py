@@ -63,6 +63,8 @@ class McpRuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("run_ctf_investigation", names)
             self.assertIn("cancel_ctf_investigation", names)
             self.assertIn("analyze_reverse_engineering_artifact", names)
+            self.assertIn("discover_reverse_engineering_artifacts", names)
+            self.assertIn("run_bash_static_recon", names)
             self.assertIn("analyze_pwn_artifact", names)
             self.assertIn("analyze_web_artifact", names)
             self.assertIn("analyze_misc_artifact", names)
@@ -95,6 +97,7 @@ class McpRuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 archive.writestr("sample.png", image)
                 archive.writestr("nested.zip", nested_buffer.getvalue())
                 archive.writestr("sample.bin", b"\x7fELF" + b"\x00" * 32)
+                archive.writestr("sample.elf", _synthetic_elf(b"SYNTHETIC_MCP_BASH_RECON"))
                 archive.writestr("player.pcapng", _pcapng_with_hid(0x53))
                 archive.writestr("reference.pcapng", _pcapng_with_hid(0x07))
                 archive.writestr("sample.exe", _synthetic_pe())
@@ -109,7 +112,7 @@ class McpRuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             intake_data = _tool_json(intake)
             self.assertTrue(intake_data["success"], intake_data)
             report = intake_data["report"]
-            self.assertEqual(9, report["file_count"])
+            self.assertEqual(10, report["file_count"])
             self.assertIn("Crypto", report["classification"])
             self.assertTrue(any(item["type"] == "PNG image" for item in report["files"]))
             self.assertTrue(all(len(item["sha256"]) == 64 for item in report["files"]))
@@ -120,6 +123,19 @@ class McpRuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(native_result["status"], {"analyzed", "unsupported"}, native_result)
             if native_result["status"] == "analyzed":
                 self.assertTrue(native_result["operations_attempted"])
+
+            inventory = _tool_json(await client.call_tool(
+                "discover_reverse_engineering_artifacts", {"session_id": session_id}))
+            self.assertTrue(inventory["success"], inventory)
+            self.assertTrue(any(item["path"] == "synthetic_ctf_extracted/sample.elf"
+                                and item["format"] == "ELF" for item in inventory["inventory"]))
+            bash_result = _tool_json(await client.call_tool("run_bash_static_recon", {
+                "session_id": session_id, "filename": "synthetic_ctf_extracted/sample.elf"
+            }))
+            self.assertIn(bash_result["status"], {"analyzed", "unsupported"}, bash_result)
+            if bash_result["status"] == "analyzed":
+                self.assertTrue(any("SYNTHETIC_MCP_BASH_RECON" in str(item.get("evidence", {}))
+                                    for item in bash_result["findings"]))
 
             listing = await client.call_tool("list_session_files", {"session_id": session_id})
             listing_data = _tool_json(listing)
@@ -182,6 +198,13 @@ class McpRuntimeIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual("unverified",hid_diff["verification_status"])
             disassembly = _tool_json(await client.call_tool("disassemble_ctf_artifact", {"session_id":session_id,"filename":"synthetic_ctf_extracted/sample.exe"}))
             self.assertTrue(disassembly["success"],disassembly)
+            self.assertIn("function_inventory", disassembly)
+            self.assertIn("control_flow", disassembly)
+            self.assertIn("validation_hypotheses", disassembly)
+            self.assertIn("transformation_reconstruction", disassembly)
+            self.assertIn("data_flow", disassembly)
+            self.assertIn("backward_slices", disassembly)
+            self.assertIn("constant_propagation", disassembly)
             context = _tool_json(await client.call_tool("get_challenge_context", {"session_id": session_id}))
             saved_context = context["challenge_context"]
             self.assertTrue(saved_context["findings"])
@@ -585,6 +608,20 @@ def _pcapng_with_hid(key):
 def _synthetic_pe():
     data=bytearray(0x200);data[:2]=b"MZ";struct.pack_into("<I",data,0x3c,0x80);data[0x80:0x84]=b"PE\0\0"
     struct.pack_into("<HHIIIHH",data,0x84,0x8664,0,0,0,0,0xe0,0x202);struct.pack_into("<H",data,0x98,0x20b)
+    return bytes(data)
+
+
+def _synthetic_elf(extra=b""):
+    data = bytearray(0x200 + len(extra))
+    data[:16] = b"\x7fELF" + bytes((2, 1, 1, 0)) + bytes(8)
+    struct.pack_into(
+        "<HHIQQQIHHHHHH", data, 16,
+        2, 62, 1, 0x400000, 0, 0x100, 0, 64, 56, 0, 64, 2, 1,
+    )
+    section_names = b"\0.shstrtab\0"
+    data[0x80:0x80 + len(section_names)] = section_names
+    struct.pack_into("<IIQQQQIIQQ", data, 0x140, 1, 3, 0, 0, 0x80, len(section_names), 0, 0, 1, 0)
+    data[0x200:] = extra
     return bytes(data)
 
 

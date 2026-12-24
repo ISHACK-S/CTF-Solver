@@ -15,14 +15,17 @@ import requests
 from mcp.server.fastmcp import FastMCP
 from ctf_solver.credentials import load_or_create_token
 
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        logging.StreamHandler(sys.stdout)
-    ]
-)
+def _configure_logging(debug: bool = False) -> None:
+    """Route server diagnostics to stderr, never MCP stdio protocol stdout."""
+    logging.basicConfig(
+        level=logging.DEBUG if debug else logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(message)s",
+        handlers=[logging.StreamHandler(sys.stderr)],
+        force=True,
+    )
+
+
+_configure_logging()
 logger = logging.getLogger(__name__)
 
 # Default configuration
@@ -61,12 +64,16 @@ class KaliToolsClient:
             response = requests.get(f"{self.server_url}/{path}", timeout=self.timeout, headers=self._headers())
             return response.json()
         except requests.exceptions.RequestException as error:
+            logger.error("Execution service GET failed for %s: %s", endpoint, error)
             return {"success": False, "status": "service_error", "error": str(error)}
 
     def safe_post(self, endpoint: str, json_data: Dict[str, Any]) -> Dict[str, Any]:
         operation_map = {"api/tools/nmap": "nmap.scan", "api/forensics/exiftool": "exiftool.inspect"}
         if endpoint in operation_map:
-            return self.run_operation(operation_map[endpoint], json_data)
+            parameters = dict(json_data)
+            session_id = parameters.pop("session_id", None)
+            return self.run_operation(operation_map[endpoint], parameters,
+                session_id=session_id if isinstance(session_id, str) else None)
         path_map = {
             "api/session/create": "api/sessions",
             "api/file/upload": "api/artifacts/upload",
@@ -91,13 +98,15 @@ class KaliToolsClient:
             response = requests.post(f"{self.server_url}/{path}", json=json_data, timeout=self.timeout, headers=self._headers())
             return response.json()
         except requests.exceptions.RequestException as error:
+            logger.error("Execution service POST failed for %s: %s", endpoint, error)
             return {"success": False, "status": "service_error", "error": str(error)}
 
     def _headers(self) -> Dict[str, str]:
         token_path = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "CTF-Solver" / "service.token"
         try:
             token = load_or_create_token(token_path)
-        except OSError:
+        except OSError as error:
+            logger.error("Unable to load MCP service token: %s", error)
             token = ""
         return {"Authorization": f"Bearer {token}"} if token else {}
 
@@ -105,8 +114,12 @@ class KaliToolsClient:
         """Reject legacy shell execution requests."""
         return {"success": False, "status": "unsupported", "error": "Arbitrary shell commands are disabled"}
 
-    def run_operation(self, operation: str, parameters: Dict[str, Any]) -> Dict[str, Any]:
-        return self.safe_post("api/operations/run", {"operation": operation, "parameters": parameters})
+    def run_operation(self, operation: str, parameters: Dict[str, Any],
+                      session_id: Optional[str] = None) -> Dict[str, Any]:
+        payload = {"operation": operation, "parameters": parameters}
+        if session_id is not None:
+            payload["session_id"] = session_id
+        return self.safe_post("api/operations/run", payload)
 
     def run_analysis(self, session_id: str, operation: str, parameters: Dict[str, Any]) -> Dict[str, Any]:
         return self.safe_post("api/analysis/run", {"session_id": session_id, "operation": operation, "parameters": parameters})
@@ -130,8 +143,10 @@ class KaliToolsClient:
                 timeout=min(self.timeout, 45), headers=self._headers())
             return response.json()
         except requests.exceptions.RequestException as error:
+            logger.error("Scoped execution service call failed for %s: %s", endpoint, type(error).__name__)
             return {"success": False, "status": "service_error", "error": type(error).__name__}
         except ValueError:
+            logger.error("Scoped execution service returned invalid JSON for %s", endpoint)
             return {"success": False, "status": "service_error", "error": "Execution service returned invalid JSON"}
     
     def check_health(self) -> Dict[str, Any]:
@@ -153,6 +168,7 @@ def setup_mcp_server(kali_client: KaliToolsClient) -> FastMCP:
     Returns:
         Configured FastMCP instance
     """
+    _configure_logging()
     mcp = FastMCP("ctf-solver-windows")
     
     @mcp.tool(annotations={
@@ -161,6 +177,7 @@ def setup_mcp_server(kali_client: KaliToolsClient) -> FastMCP:
         "idempotentHint": True
     })
     def nmap_scan(
+        session_id: str,
         target: str,
         scan_type: str = "-sV",
         ports: str = "",
@@ -170,15 +187,17 @@ def setup_mcp_server(kali_client: KaliToolsClient) -> FastMCP:
         Execute an Nmap network scan to discover hosts, open ports, services, and versions.
 
         Args:
-            target: Target IP address or hostname to scan (e.g., '192.168.1.1' or 'example.com')
-            scan_type: Nmap scan type - use '-sV' for version detection, '-sS' for SYN scan, '-sT' for TCP connect, '-sU' for UDP scan, or '-A' for aggressive scan (default: '-sV')
-            ports: Ports to scan - can be single port '80', range '1-1000', comma-separated list '22,80,443', or empty for default ports (default: '')
-            additional_args: Additional Nmap arguments like '-O' for OS detection or '--script vuln' for vulnerability scripts (default: '')
+            session_id: Session ID whose scope explicitly authorizes the target, transport protocol, and requested ports
+            target: One target IP address or hostname explicitly authorized for this session
+            scan_type: Registered Nmap scan type: '-sV', '-sT', '-sU', '-sS', or '-sn' (default: '-sV')
+            ports: Explicit ports to scan; every port must be authorized for the session (for example '80,443')
+            additional_args: Reserved for compatibility; custom Nmap arguments are not accepted
 
         Returns:
             Scan results including discovered ports, services, and version information
         """
         data = {
+            "session_id": session_id,
             "target": target,
             "scan_type": scan_type,
             "ports": ports,
@@ -679,14 +698,28 @@ def setup_mcp_server(kali_client: KaliToolsClient) -> FastMCP:
         return kali_client.run_analysis(session_id, "reverse_engineering.file", {"filename": filename})
 
     @mcp.tool()
+    def discover_reverse_engineering_artifacts(session_id: str,
+                                               filenames: list[str] | None = None) -> Dict[str, Any]:
+        """Recursively inventory session artifacts, classify supported binary and source formats, and report embedded or related-file evidence without extracting or executing challenge code."""
+        return kali_client.run_analysis(session_id, "reverse_engineering.inventory", {"filenames": filenames})
+
+    @mcp.tool()
     def analyze_binary_with_native_tools(session_id: str, filename: str) -> Dict[str, Any]:
         """Run available GNU readelf and strings through the bounded Windows supervisor on a session-owned ELF/PE artifact. Missing tools are reported unsupported; no uploaded program is executed."""
         return kali_client.run_analysis(session_id, "reverse_engineering.native_tools", {"filename": filename})
 
     @mcp.tool()
-    def disassemble_ctf_artifact(session_id: str, filename: str) -> Dict[str, Any]:
-        """Run a locally validated GNU objdump over a session-owned binary, bounded to the first 64 KiB and a 20-second process limit; the challenge file is parsed, never executed."""
-        return kali_client.run_analysis(session_id, "reverse_engineering.disassemble", {"filename": filename})
+    def run_bash_static_recon(session_id: str, filename: str) -> Dict[str, Any]:
+        """Run the fixed GNU readelf/strings sequence through a locally discovered Git Bash or MSYS2 Bash and the Windows supervisor. Only quoted artifact and executable argv values are passed; no uploaded code or caller-supplied shell script is executed."""
+        return kali_client.run_analysis(session_id, "reverse_engineering.bash_recon", {"filename": filename})
+
+    @mcp.tool()
+    def disassemble_ctf_artifact(session_id: str, filename: str,
+                                 candidate_verifier_sha256: Optional[str] = None) -> Dict[str, Any]:
+        """Run bounded GNU objdump/readelf static reconstruction; optionally verify recovered candidates with a caller-supplied SHA-256 digest. The challenge binary is parsed, never executed."""
+        return kali_client.run_analysis(session_id, "reverse_engineering.disassemble",
+                                        {"filename": filename,
+                                         "candidate_verifier_sha256": candidate_verifier_sha256})
 
     @mcp.tool()
     def analyze_pwn_artifact(session_id: str, filename: str) -> Dict[str, Any]:
@@ -1929,7 +1962,8 @@ Specify these paths in the wordlist parameter of scanning tools like gobuster, d
 
 ## Phase 1: Initial Discovery
 1. Run server_health() to verify Kali tools are available
-2. Run nmap_scan(target="{target}", scan_type="-sV", ports="") for initial port discovery
+2. After authorize_ctf_target(session_id=..., hosts=[...], ports=[...], protocols=[...]),
+   run nmap_scan(session_id=..., target="{target}", scan_type="-sV", ports="80,443")
 
 ## Phase 2: Service Enumeration
 Based on open ports from Phase 1:
@@ -3069,9 +3103,14 @@ def create_server(config: dict = None) -> FastMCP:
     # Set up and return the MCP server
     return setup_mcp_server(kali_client)
 
+class StderrArgumentParser(argparse.ArgumentParser):
+    def print_help(self, file=None):
+        super().print_help(file=sys.stderr)
+
+
 def parse_args():
     """Parse command line arguments."""
-    parser = argparse.ArgumentParser(description="Run the Kali MCP Client")
+    parser = StderrArgumentParser(description="Run the Kali MCP Client")
     parser.add_argument("--server", type=str,
                       default=os.environ.get("CTF_EXECUTION_SERVICE_URL", DEFAULT_EXECUTION_SERVICE),
                       help=f"Execution service URL (default: {DEFAULT_EXECUTION_SERVICE})")
@@ -3091,10 +3130,8 @@ def parse_args():
 def main():
     """Main entry point for the MCP server."""
     args = parse_args()
-
-    # Configure logging based on debug flag
+    _configure_logging(args.debug)
     if args.debug:
-        logger.setLevel(logging.DEBUG)
         logger.debug("Debug logging enabled")
 
     # Initialize the Kali Tools client

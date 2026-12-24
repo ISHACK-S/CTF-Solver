@@ -10,7 +10,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import TimeoutError as FutureTimeout
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit
@@ -21,6 +21,9 @@ MAX_HTTP_RESPONSE = 1024 * 1024
 MAX_TCP_BUFFER = 256 * 1024
 MAX_PAGE_TEXT = 40_000
 _SECRET_HEADERS = {"authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"}
+_LOCAL_TARGET_NETWORKS = tuple(ipaddress.ip_network(value) for value in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
+))
 
 
 class ScopeError(ValueError):
@@ -37,6 +40,7 @@ class TargetScope:
     tcp: bool = False
     active_testing: bool = False
     allow_local_targets: bool = False
+    nmap_addresses: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     @classmethod
     def parse(cls, value: object) -> "TargetScope":
@@ -48,23 +52,39 @@ class TargetScope:
             raise ValueError("hosts must be a list of 1 to 32 hostnames or IP addresses")
         if (not isinstance(ports, list) or not ports or len(ports) > 64
                 or any(type(p) is not int or not 1 <= p <= 65535 for p in ports)):
-            raise ValueError("ports must be a non-empty list of valid TCP ports")
+            raise ValueError("ports must be a non-empty list of valid ports")
         if (not isinstance(protocols, list) or not protocols
-                or any(p not in {"http", "https", "tcp", "tls", "ws", "wss"} for p in protocols)):
-            raise ValueError("protocols may contain only http, https, tcp, tls, ws, wss")
+                or any(p not in {"http", "https", "tcp", "udp", "tls", "ws", "wss"} for p in protocols)):
+            raise ValueError("protocols may contain only http, https, tcp, udp, tls, ws, wss")
         flags = {}
         for name in ("browser", "http", "tcp", "active_testing", "allow_local_targets"):
             flag = value.get(name, False)
             if type(flag) is not bool:
                 raise ValueError(f"{name} must be a boolean")
             flags[name] = flag
-        return cls(tuple(sorted(set(h.lower().rstrip(".").strip("[]") for h in hosts))),
-                   tuple(sorted(set(ports))), tuple(sorted(set(protocols))), **flags)
+        normalized_hosts = tuple(sorted({_normalize_scope_host(host) for host in hosts}))
+        bindings_value = value.get("nmap_addresses", {})
+        if not isinstance(bindings_value, dict):
+            raise ValueError("nmap_addresses must be an object")
+        bindings = []
+        total_addresses = 0
+        for host, addresses in bindings_value.items():
+            normalized_host = _normalize_scope_host(host) if isinstance(host, str) else ""
+            if normalized_host not in normalized_hosts or not isinstance(addresses, list) or not addresses:
+                raise ValueError("nmap DNS bindings must belong to an authorized host")
+            normalized_addresses = tuple(sorted({_normalize_ip_address(address) for address in addresses}))
+            total_addresses += len(normalized_addresses)
+            if len(normalized_addresses) > 64 or total_addresses > 64:
+                raise ValueError("Nmap DNS bindings exceed the address limit")
+            bindings.append((normalized_host, normalized_addresses))
+        return cls(normalized_hosts, tuple(sorted(set(ports))),
+                   tuple(sorted(set(protocols))), nmap_addresses=tuple(sorted(bindings)), **flags)
 
     def public_dict(self) -> dict[str, Any]:
         return {"hosts": list(self.hosts), "ports": list(self.ports), "protocols": list(self.protocols),
                 "browser": self.browser, "http": self.http, "tcp": self.tcp,
-                "active_testing": self.active_testing, "allow_local_targets": self.allow_local_targets}
+                "active_testing": self.active_testing, "allow_local_targets": self.allow_local_targets,
+                "nmap_addresses": {host: list(addresses) for host, addresses in self.nmap_addresses}}
 
     @classmethod
     def coerce(cls, value: object) -> "TargetScope":
@@ -126,36 +146,183 @@ class TargetScope:
         addresses = _validate_resolved_host(host, self.allow_local_targets)
         return addresses[0], port
 
+    def with_nmap_bindings(self) -> "TargetScope":
+        bindings = []
+        total_addresses = 0
+        for host in self.hosts:
+            addresses = _resolve_host_addresses(host)
+            _validate_target_addresses(addresses, self.allow_local_targets)
+            total_addresses += len(addresses)
+            if total_addresses > 64:
+                raise ScopeError("authorized Nmap scope resolves to too many addresses")
+            bindings.append((host, tuple(addresses)))
+        return replace(self, nmap_addresses=tuple(sorted(bindings)))
+
+    def authorize_nmap_target(self, target: object, ports: object,
+                              scan_type: object = "-sV") -> tuple[list[str], str]:
+        if not isinstance(target, str) or not _valid_host(target) or target.startswith("-"):
+            raise ScopeError("Nmap target must be one unambiguous hostname or IP address")
+        if not isinstance(scan_type, str) or scan_type not in {"-sV", "-sT", "-sU", "-sS", "-sn"}:
+            raise ScopeError("unsupported Nmap scan type")
+        transport = "udp" if scan_type == "-sU" else "tcp"
+        if transport not in self.protocols:
+            raise ScopeError(f"{transport.upper()} scanning is not in the session's authorized protocol scope")
+        requested_ports = _parse_authorized_nmap_ports(ports, self.ports)
+        bindings = dict(self.nmap_addresses)
+        for host in self.hosts:
+            try:
+                address = _normalize_ip_address(host)
+            except ValueError:
+                continue
+            bindings.setdefault(host, (address,))
+
+        try:
+            address = _normalize_ip_address(target)
+        except ValueError:
+            host = _normalize_scope_host(target)
+            if host not in self.hosts:
+                raise ScopeError("hostname is not in the session's authorized target scope")
+            pinned = bindings.get(host)
+            if not pinned:
+                raise ScopeError("hostname has no pinned DNS authorization; reauthorize the target scope")
+            current = _resolve_host_addresses(host)
+            _validate_target_addresses(current, self.allow_local_targets)
+            if set(current) != set(pinned):
+                raise ScopeError("hostname DNS answers changed since authorization; reauthorize the target scope")
+            addresses = list(pinned)
+        else:
+            addresses = [address]
+            literal_addresses = set()
+            for host in self.hosts:
+                try:
+                    literal_addresses.add(_normalize_ip_address(host))
+                except ValueError:
+                    continue
+            if address not in literal_addresses:
+                matched_hostname = False
+                for host, pinned in bindings.items():
+                    if address not in pinned:
+                        continue
+                    current = _resolve_host_addresses(host)
+                    _validate_target_addresses(current, self.allow_local_targets)
+                    if set(current) != set(pinned):
+                        raise ScopeError("hostname DNS answers changed since authorization; reauthorize the target scope")
+                    matched_hostname = True
+                if not matched_hostname:
+                    raise ScopeError("IP address is not in the session's authorized target scope")
+
+        _validate_target_addresses(addresses, self.allow_local_targets)
+        families = {ipaddress.ip_address(value).version for value in addresses}
+        if len(families) != 1:
+            raise ScopeError("mixed IPv4 and IPv6 DNS answers are ambiguous for Nmap")
+        return addresses, requested_ports
+
+
+def _normalize_scope_host(host: str) -> str:
+    value = host.strip("[]").rstrip(".").lower()
+    try:
+        return _normalize_ip_address(value)
+    except ValueError:
+        return value
+
+
+def _normalize_ip_address(value: object) -> str:
+    if not isinstance(value, str) or "%" in value:
+        raise ValueError("IP address is invalid")
+    address = ipaddress.ip_address(value.strip("[]"))
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        return str(address.ipv4_mapped)
+    return str(address)
+
 
 def _valid_host(host: str) -> bool:
     if not host or len(host) > 253 or any(c.isspace() for c in host) or any(c in host for c in "/\\@#%"):
         return False
+    if host.startswith("[") or host.endswith("]"):
+        if not (host.startswith("[") and host.endswith("]")
+                and host.count("[") == 1 and host.count("]") == 1):
+            return False
+        try:
+            return isinstance(ipaddress.ip_address(host[1:-1]), ipaddress.IPv6Address)
+        except ValueError:
+            return False
     try:
-        ipaddress.ip_address(host.strip("[]"))
+        ipaddress.ip_address(host)
         return True
     except ValueError:
+        if re.fullmatch(r"[0-9.-]+", host):
+            return False
         return bool(re.fullmatch(r"(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)(?:\.(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?))*\.?", host))
 
 
 def _validate_resolved_host(host: str, allow_local: bool) -> list[str]:
+    addresses = _resolve_host_addresses(host)
+    _validate_target_addresses(addresses, allow_local)
+    return addresses
+
+
+def _resolve_host_addresses(host: str) -> list[str]:
     try:
-        addresses = [str(ipaddress.ip_address(host.strip("[]")))]
+        addresses = [_normalize_ip_address(host)]
     except ValueError:
         try:
-            addresses = sorted({item[4][0] for item in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)})
-        except OSError as error:
+            addresses = sorted({_normalize_ip_address(item[4][0])
+                                for item in socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)})
+        except (OSError, IndexError, TypeError, ValueError) as error:
             raise ScopeError(f"target DNS resolution failed: {error.__class__.__name__}") from error
     if not addresses:
         raise ScopeError("target resolved to no addresses")
+    if len(addresses) > 64:
+        raise ScopeError("target resolved to too many addresses")
+    return addresses
+
+
+def _validate_target_addresses(addresses: list[str], allow_local: bool) -> None:
     for value in addresses:
-        address = ipaddress.ip_address(value.split("%", 1)[0])
-        if address.is_loopback and not allow_local:
-            raise ScopeError("loopback targets require explicit local-target authorization")
-        if not address.is_global and not address.is_loopback:
-            raise ScopeError("private, reserved, and link-local targets are blocked to prevent access to internal services")
+        address = ipaddress.ip_address(_normalize_ip_address(value))
         if address.is_link_local or address.is_multicast or address.is_unspecified:
             raise ScopeError("link-local, multicast, and unspecified targets are blocked")
-    return addresses
+        if address.is_loopback and not allow_local:
+            raise ScopeError("loopback targets require explicit local-target authorization")
+        if address.is_private and not allow_local:
+            raise ScopeError("private targets require explicit local-target authorization")
+        if not address.is_global and not (allow_local and _is_explicit_local_address(address)):
+            raise ScopeError("reserved targets are blocked")
+
+
+def _is_explicit_local_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    return address.is_loopback or any(
+        address.version == network.version and address in network
+        for network in _LOCAL_TARGET_NETWORKS
+    )
+
+
+def _parse_authorized_nmap_ports(ports: object, authorized_ports: tuple[int, ...]) -> str:
+    if not isinstance(ports, str) or not ports or len(ports) > 1024:
+        raise ScopeError("Nmap requires an explicit non-empty list of authorized ports")
+    if not re.fullmatch(r"[0-9,-]+", ports):
+        raise ScopeError("Nmap ports must be a comma-separated list of valid ports or ranges")
+    requested: set[int] = set()
+    for item in ports.split(","):
+        if not item or item.count("-") > 1:
+            raise ScopeError("Nmap port specification is malformed")
+        bounds = item.split("-")
+        try:
+            start = int(bounds[0])
+            end = int(bounds[-1])
+        except ValueError as error:
+            raise ScopeError("Nmap port specification is malformed") from error
+        if not 1 <= start <= 65535 or not 1 <= end <= 65535 or start > end:
+            raise ScopeError("Nmap port ranges must be ascending and between 1 and 65535")
+        if end - start + 1 > len(authorized_ports) or len(requested) + end - start + 1 > len(authorized_ports):
+            raise ScopeError("requested Nmap ports exceed the authorized port set")
+        values = set(range(start, end + 1))
+        if requested.intersection(values):
+            raise ScopeError("Nmap port specification contains duplicate ports")
+        requested.update(values)
+    if not requested.issubset(set(authorized_ports)):
+        raise ScopeError("requested Nmap port is not in the session's authorized port scope")
+    return ",".join(str(port) for port in sorted(requested))
 
 
 class SessionRateLimiter:

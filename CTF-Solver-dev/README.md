@@ -1,124 +1,81 @@
 # CTF-Solver
 
-**A Windows-first, local CTF challenge intake and analysis workspace with an MCP interface.**
+CTF-Solver is a Windows-first, local CTF investigation platform. It accepts challenge archives, isolates authenticated sessions, inventories artifacts, runs bounded specialist analysis, and exposes the workflow through MCP. It is an investigation assistant, not an unrestricted autonomous exploitation system.
 
-CTF-Solver is an experimental analysis assistant, not a fully autonomous solver. It accepts challenge artifacts, records hashes and reconnaissance, and dispatches bounded static analysis to specialist engines. Its findings are leads: candidate flags remain **unverified** until checked independently against a challenge checker or reproduced solution.
+Findings are evidence and hypotheses. Candidate flags are not claimed to be correct until independently verified by a caller-provided SHA-256 digest or a separate trusted validation workflow.
 
-The current analysis MVP uses Python standard-library parsers. It does not require Kali Linux, WSL2, Docker, or execution of uploaded challenge binaries. The service is designed for a single-user Windows machine and binds to loopback.
+## Current capabilities
 
-## Contents
+### Session and artifact management
 
-- [What works today](#what-works-today)
-- [Architecture](#architecture)
-- [Requirements and setup](#requirements-and-setup)
-- [Run the local service](#run-the-local-service)
-- [Connect an MCP client](#connect-an-mcp-client)
-- [Typical challenge workflow](#typical-challenge-workflow)
-- [Iterative investigation](#iterative-investigation)
-- [Capability and evidence matrix](#capability-and-evidence-matrix)
-- [Security model and limits](#security-model-and-limits)
-- [Tests](#tests)
-- [Known limitations and roadmap](#known-limitations-and-roadmap)
-- [Contributing](#contributing)
-- [License](#license)
+- Authenticated loopback HTTP service with Windows DPAPI-protected bearer-token storage
+- Isolated per-session workspaces and artifact downloads
+- Session quotas, expiry, cleanup, cancellation, and concurrent lifecycle handling
+- Bounded ZIP intake with traversal, duplicate, link, compression-ratio, depth, count, and size controls
+- Persistent investigation traces, hypotheses, findings, candidates, and reports
 
-## What works today
+### Analysis specialists
 
-- Create authenticated, isolated analysis sessions and persist challenge context.
-- Upload a ZIP through MCP, retain the original archive, inspect it, and extract it under bounded limits.
-- Inventory files using signatures, sizes, SHA-256 hashes, and bounded string extraction.
-- Dispatch files to Crypto, Forensics, Reverse Engineering, Pwn, Web, and Misc analysis modules.
-- Analyze selected encodings, XOR and classical ciphers, bounded RSA weaknesses, selected EXIF/PNG/PCAP/PCAPNG/HID data, static PE/ELF/APK structure, and offline web or text clues. Optional TShark, ExifTool, and 7-Zip forensic adapters are called through the Windows supervisor when their executables are available.
-- Return structured findings with evidence, source, method, confidence, and a suggested next step.
-- Use registered Windows executable operations only when their implementation and local executable are available. The current host-tested integrations include GNU `strings`, `readelf`, and `objdump` for bounded static binary analysis; Nmap and OpenSSL have successful version probes, while a version probe alone is not a specialist-engine integration. See the [Phase 15 toolchain audit](Reports/Toolchain-20261215-142827.md) for this machine's observed status.
+- **Crypto:** encodings, classical ciphers, repeating-key XOR, selected RSA attacks, PRNG analysis, bounded transformation chains, and optional Z3 support
+- **Forensics:** signatures, strings, selected image/EXIF, PCAP/PCAPNG, HID, archive, and native-tool evidence
+- **Reverse Engineering:** PE/ELF, APK/JAR/DEX/.NET/Unity metadata inventory, bounded GNU binutils analysis, control-flow hints, validation-routine ranking, register/memory tracking, backward slices, and transformation reconstruction
+- **Pwn:** static source-pattern and PE/ELF mitigation triage
+- **Web:** offline HTML, JavaScript, route, JWT, and live scoped browser/HTTP investigation
+- **Misc:** signature, Unicode, polyglot, and byte-aligned text clues
 
-The repository still registers some historical Kali tool names for compatibility. Those handlers do not provide working Windows implementations and return an unsupported response. Their registration is not evidence that the tool is available. Arbitrary shell-command execution is disabled. See [Phase 15 native tool audit](PHASE15_REAL_TOOLS.md) and [Phase 16 forensics integration](PHASE16_FORENSICS.md) for host-verified tools and forensic adapter limits.
+The Reverse Engineering implementation is not a decompiler and does not execute challenge binaries. Data-flow reconstruction is bounded and heuristic. Indirect branches, aliasing, heap modeling, floating-point flow, and obfuscated binaries are not fully supported.
+
+### MCP
+
+The MCP server exposes typed tools for:
+
+- Session creation, listing, context, and deletion
+- Challenge archive intake and session artifact retrieval
+- Investigation, crypto, forensics, web, misc, pwn, and reverse-engineering analysis
+- Native `readelf`, `strings`, `objdump`, and fixed Bash static-recon workflows
+- Browser, scoped HTTP, and TCP evidence operations
+
+The preferred transport is MCP stdio. The HTTP service and MCP server communicate only over loopback in supported local use.
 
 ## Architecture
 
-```mermaid
-flowchart TD
-    Client[MCP client, preferably stdio] --> MCP[Typed MCP tool handlers]
-    MCP -->|loopback HTTP + bearer token| Service[Windows service at 127.0.0.1]
-    Service --> Sessions[Authenticated sessions and artifact store]
-    Sessions --> Intake[Bounded ZIP intake and reconnaissance]
-    Intake --> Context[Persistent challenge context]
-    Context --> Orchestrator[Bounded dispatch and finding deduplication]
-    Orchestrator --> Crypto[Crypto]
-    Orchestrator --> Forensics[Forensics]
-    Orchestrator --> RE[Reverse Engineering]
-    Orchestrator --> Pwn[Pwn]
-    Orchestrator --> Web[Offline Web]
-    Orchestrator --> Misc[Misc]
-    Service --> Ops[Typed optional executable operations]
-    Ops --> Supervisor[Windows Job Object supervisor]
-    Supervisor --> OpWorkspace[Temporary operation workspace]
+```text
+MCP host
+  -> MCP stdio/server tools
+  -> authenticated loopback HTTP client
+  -> session store and challenge intake
+  -> multi-specialist investigation engine
+  -> typed operation registry
+  -> Windows process supervisor
+  -> explicit external executable or internal Python analyzer
 ```
 
-The HTTP service owns session and analysis state. The MCP process is a local client: it sends typed requests to the authenticated service rather than executing arbitrary commands. Specialist engines use bounded Python analysis; external tools are separate, explicitly registered operations.
+See [WINDOWS_ARCHITECTURE.md](WINDOWS_ARCHITECTURE.md) for operation contracts and implementation boundaries.
 
-For operation details and parser boundaries, see [WINDOWS_ARCHITECTURE.md](WINDOWS_ARCHITECTURE.md). For artifact provenance and synthetic-regression evidence, see [PHASE12_REGRESSION.md](PHASE12_REGRESSION.md). The process supervisor's tested limits and security boundaries are documented in [Phase 14](PHASE14_EXECUTION_ISOLATION.md).
+## Requirements
 
-## Requirements and setup
+- Windows 11 is the primary supported platform.
+- Python 3.12 or later.
+- The project virtual environment at `.\.venv`.
+- The declared runtime dependencies:
+  - `mcp[cli]`
+  - `requests`
+- Optional Playwright support for browser/Web workflows.
 
-- Windows 11 (the service uses Windows DPAPI to protect its local service token).
-- Python **3.12 or later**. The current project environment was exercised with Python 3.14; other supported Python versions should be validated in your environment.
-- Network access to the configured Python package index for initial dependency installation.
-- Git is optional if you already have a source checkout.
+No package installation is performed automatically by CTF-Solver.
 
-The declared runtime dependencies are `mcp[cli]` and `requests`, as specified in `pyproject.toml`. Analysis modules primarily use the Python standard library. Z3 is an optional adapter and is not installed by the base setup. No dependency lock file is currently provided.
+## Setup
 
-From a PowerShell terminal, in the repository root:
-
-```powershell
-Set-Location C:\path\to\CTF-Solver-dev
-
-# Select a Python 3.12+ installation. The `py -3` launcher may be used if it
-# selects an appropriate version on your machine.
-python --version
-python -m venv .venv
-\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install "mcp[cli]>=1.13.0,<2.0.0" "requests>=2.32.0"
-
-# Both source roots are needed when running from this checkout: the MCP package
-# is in src\my_server, while ctf_solver is currently a repository-root package.
-$env:PYTHONPATH = "$PWD\src;$PWD"
-```
-
-If PowerShell blocks virtual-environment activation, use the environment's interpreter directly instead of changing the machine execution policy:
+From PowerShell in the repository root:
 
 ```powershell
-.\.venv\Scripts\python.exe -m pip install "mcp[cli]>=1.13.0,<2.0.0" "requests>=2.32.0"
-$env:PYTHONPATH = "$PWD\src;$PWD"
-```
-
-Run commands from the repository root. The current build metadata configures `uv_build` for `my_server` under `src`; `ctf_solver` is a root-level package and is not included by that package configuration. Therefore this README uses `PYTHONPATH` rather than claiming that an editable install of the project packages both modules. This packaging boundary should be resolved before publishing a distributable package.
-
-## Run the local service
-
-Open a PowerShell window in the repository root and start the service:
-
-```powershell
-Set-Location C:\path\to\CTF-Solver-dev
 $env:PYTHONPATH = "$PWD\src;$PWD"
 .\.venv\Scripts\python.exe -m ctf_solver.service --host 127.0.0.1 --port 5000
 ```
 
-The service rejects non-loopback bind addresses. Keep this process running while using the MCP server. Its minimal health probe is unauthenticated; session and analysis routes require the local bearer token.
+The service creates or loads its local bearer token below `%LOCALAPPDATA%\CTF-Solver`. Do not print or publish the token.
 
-Useful local checks from another PowerShell window:
-
-```powershell
-Invoke-RestMethod http://127.0.0.1:5000/health
-Invoke-RestMethod http://127.0.0.1:5000/api/capabilities
-```
-
-The capabilities endpoint is authenticated, so a request without the MCP client's bearer token is expected to be rejected. Do not copy or publish the token. The service creates or loads its token under the current user's `%LOCALAPPDATA%\CTF-Solver` directory and protects it with Windows DPAPI.
-
-## Connect an MCP client
-
-The recommended transport is **stdio**, which keeps the MCP server as a child process of the MCP host. Configure the MCP host with the Python interpreter and working-directory paths for your checkout. Example JSON fragment (replace the placeholder path):
+Example MCP stdio configuration:
 
 ```json
 {
@@ -134,87 +91,125 @@ The recommended transport is **stdio**, which keeps the MCP server as a child pr
 }
 ```
 
-Start the local HTTP service before asking the MCP host to invoke tools. The MCP client defaults to `http://127.0.0.1:5000`; `CTF_EXECUTION_SERVICE_URL` can select another local service URL if needed. Keep the service bound to loopback. Although streamable HTTP is supported by the MCP entry point, stdio is the preferred local integration.
+Keep `PYTHONPATH` set to both `src` and the repository root for checkout-based use.
 
-Check the actual tools exposed by the running server through the MCP host's tool discovery. Useful supported tools include `server_health`, `create_analysis_session`, `intake_challenge_archive`, `analyze_ctf_challenge`, `analyze_forensic_artifact`, `analyze_crypto_challenge`, `analyze_reverse_engineering_artifact`, `analyze_binary_with_native_tools`, `analyze_pwn_artifact`, `analyze_web_artifact`, `analyze_misc_artifact`, `get_challenge_context`, `list_session_files`, `download_session_artifact`, and session deletion/listing tools. Some additional registered historical tools return structured `unsupported` results.
+## Typical workflow
 
-## Typical challenge workflow
+1. Create an analysis session.
+2. Upload a ZIP archive through `intake_challenge_archive`.
+3. Inventory or analyze the extracted artifacts.
+4. Run a specialist or iterative investigation.
+5. Review findings, hypotheses, operation provenance, and candidate lifecycle.
+6. Independently verify candidate values.
+7. Download reports or delete the session.
 
-Names and arguments below illustrate the intended sequence; invoke them through an MCP client that has discovered the server tools. Tool results, not this example, determine whether an operation succeeded.
+The archive and artifacts remain session-owned. Relative artifact paths are required for analysis operations.
 
-1. Call `create_analysis_session` and retain the returned session ID.
-2. Read the challenge ZIP as bytes in PowerShell and base64-encode it for the MCP argument:
+## Windows tools
 
-   ```powershell
-   $zipBytes = [IO.File]::ReadAllBytes((Resolve-Path .\challenge.zip))
-   $contentBase64 = [Convert]::ToBase64String($zipBytes)
-   ```
+The tool registry discovers executables dynamically. Registered operations are passed explicit argument arrays with `shell=False`.
 
-3. Call `intake_challenge_archive` with `session_id`, `filename` (for example `challenge.zip`), and `content_base64`. The original archive is retained as an artifact; extracted files and a reconnaissance report are stored within the session.
-4. Call `analyze_ctf_challenge` with the session ID. Optionally pass relative `filenames` and an `engines` list such as `crypto`, `forensics`, `reverse_engineering`, `pwn`, `web`, and `misc`.
-5. Review `get_challenge_context` for persisted findings and provenance. Use `list_session_files` and `download_session_artifact` to retrieve individual artifacts or reports.
-6. Delete the session when its data is no longer needed.
+Current host-tested tools include:
 
-All returned paths should be treated as session-relative names. Findings and flag-shaped strings are candidates, not validation.
+- GNU `objdump`
+- GNU `readelf`
+- GNU `strings`
+- Git Bash/MSYS2 for a fixed readelf/strings workflow
+- GCC for synthetic fixture compilation in tests
 
-### Iterative investigation
+Tool presence is not equivalent to successful specialist integration. Missing tools return structured unsupported or unavailable results.
 
-After intake, call `run_ctf_investigation` with a session ID. It ranks supported static operations from artifact type and content, records a trace and hypotheses, and can hand encoded-looking evidence from Web, Forensics, Reverse Engineering, or Misc to Crypto. Repeated operations are suppressed using artifact/input hashes. Optional `engines`, `filenames`, and conservative `budgets` can narrow the run; see [Phase 13 investigation notes](PHASE13_INVESTIGATION.md) for defaults and limits.
+## Execution supervisor
 
-The investigator creates a report at a session-relative path such as `Reports/Investigation-<UUID>.json`; retrieve it with `download_session_artifact`. It does not execute binaries or challenge-provided checkers. Flag syntax is only format validation, and this version leaves verification `unverified`.
+External tools run through Windows process supervision with:
 
-## Capability and evidence matrix
+- Explicit executable paths
+- Argument arrays
+- Bounded lifetime
+- Process, memory, and output limits
+- Temporary read-only staged inputs
+- Windows Job Objects where supported
+- Cancellation and descendant cleanup
 
-“Implemented” describes code in this checkout; “synthetically tested” describes tests against constructed fixtures. Neither means it solved an original CTF challenge. At the time of the Phase 12 report, original artifacts for the listed L3m0n challenges were absent from the workspace.
+The supervisor is not a complete filesystem or network sandbox. Python analyzers are bounded by input and cooperative deadlines, but are not process-isolated.
 
-| Area | Implemented | Synthetic regression | Original challenge artifact | Key limits |
-| --- | --- | --- | --- | --- |
-| Crypto | Bounded encodings, single/repeating XOR, classical ciphers, selected RSA attacks and explicit transform chains | Yes, including source-transcribed fixtures | Not tested in Phase 12 | Heuristic language scoring; no general factoring; optional Z3 is unsupported unless installed and detected |
-| Forensics | Selected EXIF/TIFF tags, PNG chunks, classic PCAP/PCAPNG parsing, best-effort IPv4/TCP payload ordering, HTTP clues, USBPcap HID reports, ZIP reconnaissance | Yes | Not tested in Phase 12 | Not full TCP reassembly; no TLS, IPv6, full HTTP implementation, complete EXIF vendor metadata, or descriptor-aware HID decoder |
-| Reverse Engineering | Static PE/ELF headers, selected tables/symbols, APK inventory, native library listing, IL2CPP metadata header, optional bounded objdump disassembly | Yes | Not tested in Phase 12 | No decompiler, Android binary XML parser, full Unity analysis, or CFG/function recovery |
-| Pwn | Static source-pattern and PE/ELF mitigation triage | Yes | Not tested in Phase 12 | No exploit generation/execution, runtime mitigation proof, heap analysis, or ROP discovery |
-| Web | Offline HTML/JavaScript clues, routes/forms/cookies and JWT payload inspection; optional supplied-key HS256 check | Yes | Not tested in Phase 12 | No active target requests, authenticated web testing, or RS/ES JWT verification |
-| Misc | Signature/polyglot clues, invisible Unicode and byte-aligned text | Yes | Not tested in Phase 12 | QR/barcode, OCR, audio/spectrogram and steganography extraction unsupported |
-| Orchestration | One-pass classifier plus a priority-ranked iterative investigator with trace, hypothesis updates, and capped evidence-to-Crypto handoffs | Yes, including synthetic MCP-to-service investigation | Not tested against original artifacts | Rule-based plan; synchronous analyzers have cooperative deadline checks; challenge checkers are not run |
-| Optional executable operations | Nmap and GNU objdump operations are registered when the local discovery/validation permits | The Phase 12 report records synthetic objdump integration; Nmap availability was detected | No challenge-level test | Tool presence does not imply broad tool coverage; consult live capabilities and operation results |
+Challenge binaries and challenge-provided checkers are not executed.
 
-The detailed [Phase 12 report](PHASE12_REGRESSION.md) records artifact provenance, test evidence, and specific limitations. It reports 64 passing tests for that phase; run the test command below against the current checkout to establish its present result.
+## Security model
 
-## Security model and limits
+- Bind only to loopback.
+- Require bearer authentication for protected service routes.
+- Map sessions to the fixed authenticated local principal.
+- Validate session-relative artifact paths and workspace containment.
+- Validate active Web, HTTP, TCP, and Nmap targets against session scope.
+- Reserve MCP stdout for protocol traffic and send diagnostics to stderr or file logging.
+- Serialize session lifecycle, quota, and cleanup operations as needed.
+- Enforce archive and storage quotas.
 
-- Bind the service to `127.0.0.1`; non-loopback binding is rejected.
-- The bearer token is generated locally and protected with current-user DPAPI on Windows. Do not log it, commit it, share it, or include it in a bug report.
-- Authentication maps to a fixed local principal; a caller-supplied user ID is not authentication. A session UUID alone does not grant access.
-- Session and artifact routes require authentication. Artifact paths are validated as relative paths contained within the owning session; absolute paths and traversal are rejected.
-- Uploaded ZIPs are untrusted. Intake limits entries, nesting, expanded bytes, per-file size, compression ratio, duplicates and unsafe link/path entries. The exact constants are implemented in `ctf_solver/intake.py` and should be checked before changing expected limits.
-- Challenge files are analyzed statically and are not intentionally executed. Optional executable operations use typed arguments and process boundaries; arbitrary shell execution is disabled.
-- The service is a single-user local application, not a hardened multi-user or remote service. Do not expose it to a LAN or the public internet.
-- Registered external tools use Windows Job Objects for process count, memory, CPU-time, lifetime and output limits. A Job Object is not a filesystem or network sandbox; output directory quotas are monitored by the application, and Python analysis deadlines remain cooperative. Uploaded binaries and challenge checkers are not executed. See [Phase 14](PHASE14_EXECUTION_ISOLATION.md).
-- Analysis input and output bounds reduce exposure, but do not make arbitrary untrusted parser input risk-free.
+The service is designed for a single logged-in Windows user. It is not a hardened multi-tenant remote service.
 
-## Tests
+## Supported CTF areas
 
-From the repository root, with dependencies installed and `PYTHONPATH` set as above:
+| Area | Supported depth |
+| --- | --- |
+| Crypto | Heuristic and bounded transformation, cipher, and RSA analysis |
+| Forensics | Static signatures and bounded parser inventory |
+| Reverse Engineering | Static PE/ELF and data-flow reconstruction; no decompilation |
+| Pwn | Static mitigation and source triage; no exploit execution |
+| Web | Offline and explicitly scoped live HTTP/browser evidence; no unrestricted scanning |
+| Misc | Basic signatures and text/encoding clues |
+
+## Optional Kali and Docker remnants
+
+The repository no longer provides Docker, Smithery, or Kali installation/deployment configuration. `kali_server.py` remains only as a compatibility entry point to the Windows service.
+
+Historical MCP names may remain for compatibility, but unsupported Linux-only tools do not imply that they are installed or operational. The maintained Windows tool registry is authoritative.
+
+## Testing
+
+Run with the project interpreter:
 
 ```powershell
-\.venv\Scripts\python.exe -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+.\.venv\Scripts\python.exe -m compileall -q ctf_solver src tests
+git diff --check
 ```
 
-The suite covers security-sensitive path and archive behavior, session and authentication flows, analysis operations, synthetic file formats, and MCP-to-service integration. A passing synthetic regression confirms behavior for its fixture, not correctness on every real challenge or a verified flag.
+Tests use synthetic fixtures and mocked external execution where practical. Passing a synthetic regression demonstrates fixture behavior, not real-world solution quality.
 
-## Known limitations and roadmap
+## Project structure
 
-- The current `pyproject.toml` build configuration packages `my_server` from `src` but does not package the root-level `ctf_solver` module. This is why checkout execution uses `PYTHONPATH`; consolidate packaging before producing an installable distribution.
-- MCP tool registration retains many legacy names and descriptions from the Kali-oriented project. Unsupported handlers should be retired or clearly marked as unsupported in a future migration.
-- Optional Z3 and external program integrations depend on separately installed and validated capabilities. This project does not install WSL2 or Docker and does not require them for its current Python analysis path.
-- Specialist engines are bounded MVPs. Improve parsers with maintained libraries only after dependency review, Windows compatibility testing, and malicious-input tests.
-- Real challenge regression coverage is limited by the absence of original challenge artifacts. Source-transcribed fixtures are identified as such in the regression report.
-- Findings need richer cross-validation, more artifact formats, and challenge-checker integration before any candidate can be considered verified.
+```text
+ctf_solver/
+  analysis/
+    crypto/
+  active_web.py
+  live_web.py
+  forensics.py
+  investigation.py
+  reverse_engineering.py
+  registry.py
+  service.py
+  sessions.py
+  supervisor.py
+src/my_server/
+tests/
+WINDOWS_ARCHITECTURE.md
+CONTRIBUTING.md
+LICENSE
+```
 
-## Contributing
+## Known limitations
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md) and [WINDOWS_ARCHITECTURE.md](WINDOWS_ARCHITECTURE.md) before making changes. Preserve loopback-only access, bounded parsing, typed operations, evidence provenance, and honest supported/unsupported reporting. Add synthetic tests for new parsers and security-sensitive behavior; label transcribed challenge data and never put reference answers in production code.
+- General decompilation and dynamic binary debugging are not implemented.
+- CFG reconstruction is incomplete for indirect branches and stripped/obfuscated binaries.
+- Constant propagation is bounded and conservative.
+- Heap aliasing and complex floating-point data flow are unsupported.
+- Offline parsers use heuristic scoring and may be ambiguous.
+- Real-world CTF coverage is not equivalent to the synthetic regression suite.
+- Nmap and other optional tools remain host-dependent and must pass scope enforcement.
+- The project is a local Windows application, not a remotely hardened multi-user service.
 
-## License
+## Development roadmap
 
-This project includes an [MIT License](LICENSE). Check that contributed code and challenge fixtures are yours to redistribute.
+Future work should prioritize better maintained parsers, stronger decompiler/data-flow integrations through the existing typed operation boundary, independent challenge verifier support, and packaging improvements. It should not add unrestricted shell execution or weaken session supervision.

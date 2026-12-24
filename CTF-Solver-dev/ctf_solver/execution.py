@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Callable, Mapping, Sequence
 import threading
 
+from .analysis.active_web import ScopeError, TargetScope
 from .supervisor import ProcessSupervisor, SupervisorLimits
 
 
@@ -78,6 +79,7 @@ class ExecutionEngine:
 
     def run(self, operation_name: str, parameters: Mapping[str, object], *,
             workspace_root: str | Path | None = None,
+            authorization_scope: TargetScope | None = None,
             cancellation_event: threading.Event | None = None,
             timeout_seconds: float | None = None,
             output_limit_bytes: int | None = None) -> dict[str, object]:
@@ -89,6 +91,19 @@ class ExecutionEngine:
                     "error": "Challenge-provided executables, scripts, and checkers are disabled"}
         if operation.classification != "external-tool":
             return {"success": False, "status": "invalid_operation", "error": "Only external-tool operations may use the process supervisor"}
+        safe_parameters = dict(parameters)
+        if operation.name == "nmap.scan":
+            if not isinstance(authorization_scope, TargetScope):
+                return {"success": False, "status": "scope_blocked",
+                        "error": "Nmap execution requires an authenticated session with an explicit target scope"}
+            try:
+                targets, ports = authorization_scope.authorize_nmap_target(
+                    parameters.get("target"), parameters.get("ports", ""),
+                    parameters.get("scan_type", "-sV"))
+            except ScopeError as error:
+                return {"success": False, "status": "scope_blocked", "error": str(error)}
+            safe_parameters["ports"] = ports
+            safe_parameters["_authorized_targets"] = targets
         capability = self.capabilities.get(operation.tool)
         if capability is None or not capability.supported or not capability.executable:
             reason = capability.reason if capability else "Tool is not registered"
@@ -108,7 +123,7 @@ class ExecutionEngine:
             if os.name == "nt" and executable_path.suffix.lower() in {".bat", ".cmd"}:
                 raise ValueError("batch scripts are unsupported because they require a command interpreter")
             if operation.validate:
-                operation.validate(parameters)
+                operation.validate(safe_parameters)
         except (OSError, KeyError, TypeError, ValueError) as error:
             return {"success": False, "status": "invalid_request", "error": str(error)}
 
@@ -121,7 +136,6 @@ class ExecutionEngine:
                 temp_dir = operation_root / "temp"
                 for directory in (input_dir, output_dir, work_dir, temp_dir):
                     directory.mkdir()
-                safe_parameters = dict(parameters)
                 if operation.input_parameter:
                     if workspace_root is None:
                         return {"success": False, "status": "workspace_required", "error": "This operation requires an owning session workspace"}

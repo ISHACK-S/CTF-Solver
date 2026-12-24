@@ -14,6 +14,7 @@ from .registry import discover_engine
 
 VERSION_OPERATIONS = {
     "objdump": "objdump.version", "readelf": "readelf.version", "strings": "strings.version",
+    "bash": "bash.version",
     "exiftool": "exiftool.version", "tshark": "tshark.version", "capinfos": "capinfos.version", "7zip": "7zip.version",
     "jadx": "jadx.version", "apktool": "apktool.version", "ghidra": "ghidra.version",
     "yara": "yara.version", "z3": "z3.version", "openssl": "openssl.version", "nmap": "nmap.version",
@@ -22,12 +23,14 @@ SPECIALIST_INTEGRATIONS = {
     "objdump": ["reverse_engineering.disassemble"],
     "readelf": ["reverse_engineering.native_tools"],
     "strings": ["reverse_engineering.native_tools"],
+    "bash": ["reverse_engineering.bash_recon"],
     "tshark": ["forensics.file"], "capinfos": ["forensics.file"], "exiftool": ["forensics.file"], "7zip": ["forensics.file"], "jadx": [], "apktool": [], "ghidra": [], "yara": [],
     "z3": ["crypto.z3.status", "crypto.z3.solve_xor_crib"],
     "openssl": [], "nmap": [],
 }
 MCP_INTEGRATIONS = {"nmap": ["nmap_scan"], "objdump": ["disassemble_ctf_artifact"],
                     "readelf": ["analyze_binary_with_native_tools"], "strings": ["analyze_binary_with_native_tools"],
+                    "bash": ["run_bash_static_recon"],
                     "tshark": ["analyze_forensic_artifact"], "capinfos": ["analyze_forensic_artifact"],
                     "exiftool": ["analyze_forensic_artifact"], "7zip": ["analyze_forensic_artifact"],
                     "z3": ["get_crypto_capabilities", "solve_crypto_xor_crib"]}
@@ -47,13 +50,14 @@ def audit_toolchain() -> dict[str, Any]:
         with tempfile.TemporaryDirectory(prefix="ctf-tool-audit-") as temp:
             root = Path(temp)
             elf = root / "harmless_fixture.elf"
-            elf.write_bytes(_minimal_elf())
+            elf.write_bytes(_minimal_elf() + b"\nSYNTHETIC_TOOLCHAIN_MARKER_15\n")
             marker = root / "strings_fixture.txt"
             marker.write_text("SYNTHETIC_TOOLCHAIN_MARKER_15\n", encoding="ascii")
             for tool, operation, artifact in (
                 ("readelf", "readelf.inspect", elf),
                 ("strings", "strings.extract", marker),
                 ("objdump", "objdump.disassemble", elf),
+                ("bash", "bash.static_recon", elf),
             ):
                 capability = engine.capabilities.get(tool)
                 if not capability or not capability.supported:
@@ -68,6 +72,9 @@ def audit_toolchain() -> dict[str, Any]:
                     verified = verified and "SYNTHETIC_TOOLCHAIN_MARKER_15" in output
                 elif tool == "objdump":
                     verified = verified and "file format" in output.lower()
+                elif tool == "bash":
+                    verified = (verified and "[readelf]" in output and "[strings]" in output
+                                and "SYNTHETIC_TOOLCHAIN_MARKER_15" in output)
                 functional[tool] = {"status": "passed" if verified else result.get("status", "failed"),
                                     "test": operation, "evidence_excerpt": output[:500] if verified else "",
                                     "return_code": result.get("return_code")}
