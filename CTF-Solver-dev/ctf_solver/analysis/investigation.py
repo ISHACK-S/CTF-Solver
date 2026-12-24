@@ -13,12 +13,14 @@ from pathlib import Path
 from typing import Any
 
 from .orchestrator import ENGINES, classify_file
+from .reverse_engineering import build_artifact_relationships
 
 REGISTERED_STEP_OPERATIONS = {
     "crypto.text", "crypto.plan", "crypto.pipeline", "crypto.classical", "crypto.rsa",
     "crypto.xor.repeating", "crypto.prng", "crypto.modern.inspect", "crypto.source.inspect",
     "crypto.hash.identify_verify", "forensics.file", "forensics.hid.compare", "reverse_engineering.file",
-    "reverse_engineering.disassemble", "reverse_engineering.native_tools", "pwn.file", "web.file", "misc.file",
+    "reverse_engineering.disassemble", "reverse_engineering.native_tools", "reverse_engineering.bash_recon",
+    "pwn.file", "web.file", "misc.file",
 }
 DEFAULT_BUDGETS = {
     "max_iterations": 32,
@@ -197,12 +199,14 @@ def run_investigation(workspace: Path, parameters: dict[str, Any], execute: Any,
         step_parameters["_remaining_seconds"] = max(.1, budgets["max_execution_seconds"] - (op_started - started))
         step_parameters["_output_limit_bytes"] = budgets["max_subprocess_output_bytes"]
         step_parameters["_cancellation_event"] = cancellation_event
+        step_parameters["_candidate_verifier_sha256"] = candidate_verifier_sha256
         try:
             result = execute(operation, step_parameters)
         except Exception as error:
             result = {"success": False, "status": "analysis_error", "findings": [], "error": type(error).__name__}
         elapsed = time.monotonic() - op_started
-        result = _bound_result(result, budgets["max_subprocess_output_bytes"])
+        result = _bound_result(result, budgets["max_subprocess_output_bytes"],
+                               candidate_verifier_sha256)
         step_findings = result.get("findings", []) if isinstance(result, dict) else []
         if not isinstance(step_findings, list):
             step_findings = []
@@ -251,6 +255,28 @@ def run_investigation(workspace: Path, parameters: dict[str, Any], execute: Any,
             completed_operations.add(f"{investigation_id}:{iterations}")
             completed_actions.add((action["source_file"], operation))
         _collect_candidates(candidates, result, action, operation)
+        if isinstance(result, dict):
+            for candidate_hypothesis in result.get("transformation_hypotheses", [])[:64]:
+                if not isinstance(candidate_hypothesis, dict):
+                    continue
+                algorithm = candidate_hypothesis.get("transformation")
+                if not isinstance(algorithm, str):
+                    continue
+                parameters_fingerprint = json.dumps(candidate_hypothesis.get("parameters", {}),
+                                                    sort_keys=True, default=str)
+                hypothesis_key = f"{action['source_file']}|{algorithm}|{parameters_fingerprint}"
+                hypothesis_id = hashlib.sha256(hypothesis_key.encode()).hexdigest()[:16]
+                status = "supported" if candidate_hypothesis.get("status") == "candidate_recovered" else "rejected"
+                hypotheses.setdefault(hypothesis_key, {
+                    "hypothesis_id": hypothesis_id,
+                    "statement": f"{algorithm} may recover a flag-shaped value from {action['source_file']}",
+                    "status": status, "rationale": "Bounded static byte transformation probe",
+                    "supporting_findings": [f"{investigation_id}:{iterations}"] if status == "supported" else [],
+                    "contradicting_findings": [f"{investigation_id}:{iterations}"] if status == "rejected" else [],
+                    "related_operations": [operation], "evidence_source": action["source_file"],
+                    "artifact_sha256": action["artifact_sha256"],
+                    "parameters": candidate_hypothesis.get("parameters", {}),
+                })
 
         if final_state == "cancelled" or (cancellation_event and cancellation_event.is_set()):
             stopping_reason = "cancelled"
@@ -263,6 +289,9 @@ def run_investigation(workspace: Path, parameters: dict[str, Any], execute: Any,
             break
 
         handoffs = _handoff_actions(action, enriched, files, selected, budgets, queued, visited)
+        if operation == "reverse_engineering.file":
+            handoffs.extend(_reverse_engineering_actions(
+                action, result, files, selected, available, queued, visited))
         if operation == "crypto.plan":
             handoffs.extend(_crypto_strategy_actions(action, result, files, selected, budgets, queued, visited))
         for handoff in handoffs:
@@ -352,11 +381,17 @@ def run_investigation(workspace: Path, parameters: dict[str, Any], execute: Any,
         "investigation_id": investigation_id,
         "classification": inventory_categories,
         "inventory": files,
+        "artifact_relationships": build_artifact_relationships(files),
         "skipped_artifacts": depth_skipped,
         "operations_performed": trace,
         "operation_states": operation_states,
         "findings": findings,
         "hypothesis_updates": list(hypotheses.values()),
+        "rejected_approaches": [
+            {"operation": item.get("operation"), "source_file": item.get("source_file"),
+             "status": item.get("status"), "reason": item.get("reason")}
+            for item in trace if item.get("status") == "not_run"
+        ],
         "cross_engine_handoffs": [item for item in trace if item.get("handoff_from")],
         "candidate_flags": candidate_flags,
         "verification_status": ((live_web or {}).get("verification", {}).get("status", "unverified")
@@ -414,6 +449,7 @@ def _inventory(root: Path, requested: list[str] | None, max_nested_depth: int) -
         if size > 32 * 1024 * 1024 or total > 256 * 1024 * 1024:
             raise ValueError("challenge exceeds analysis size limits")
         item = classify_file(path, normalized)
+        item["binary_format"] = item["format"]
         item["format"] = _format_hint(path, item["header_hex"])
         result.append(item)
     return result, skipped
@@ -423,6 +459,11 @@ def _format_hint(path: Path, header_hex: str) -> str:
     head = bytes.fromhex(header_hex)
     if head.startswith(b"\x7fELF"): return "elf"
     if head.startswith(b"MZ"): return "pe_or_dos"
+    if path.suffix.lower() == ".apk": return "apk"
+    if path.suffix.lower() == ".jar": return "jar"
+    if head.startswith(b"dex\n"): return "dex"
+    if head.startswith(b"\xca\xfe\xba\xbe"): return "java_class"
+    if head.startswith((b"\xaf\x1b\xb1\xfa", b"\xfa\xb1\x1b\xaf")): return "unity_metadata"
     if head.startswith(b"PK\x03\x04"): return "zip_or_apk"
     if head.startswith(b"\x89PNG\r\n\x1a\n"): return "png"
     if head.startswith(b"\xff\xd8\xff"): return "jpeg"
@@ -442,12 +483,15 @@ def _initial_plan(root: Path, files: list[dict[str, Any]], selected: set[str], a
         applicable: list[tuple[str, str]] = []
         if "forensics" in categories: applicable.append(("forensics.file", "recognized forensic signature or archive type"))
         if "reverse_engineering" in categories: applicable.append(("reverse_engineering.file", "executable, APK, or native binary signature/type"))
-        if item["format"] in {"elf", "pe_or_dos"} and "reverse_engineering" in selected and available("reverse_engineering.native_tools"):
+        binary_format = item.get("binary_format", item["format"])
+        if binary_format in {"ELF", "PE", "DOTNET"} and "reverse_engineering" in selected and available("reverse_engineering.native_tools"):
             applicable.append(("reverse_engineering.native_tools", "GNU binutils capability is registered and available for bounded static output"))
-        if item["format"] in {"elf", "pe_or_dos"} and "reverse_engineering" in selected and available("reverse_engineering.disassemble"):
-            applicable.append(("reverse_engineering.disassemble", "registered objdump passed availability checks for bounded static disassembly"))
-        if ("pwn" in categories and path.lower().endswith((".c", ".h", ".cpp", ".cc", ".rs"))) or item["format"] in {"elf", "pe_or_dos"}:
-            applicable.append(("pwn.file", "source or executable is eligible for static pwn triage"))
+        if (binary_format == "ELF" and "reverse_engineering" in selected
+                and available("reverse_engineering.bash_recon")
+                and not available("reverse_engineering.native_tools")):
+            applicable.append(("reverse_engineering.bash_recon", "fixed Bash workflow is available as the bounded ELF inspection fallback"))
+        if "pwn" in categories and path.lower().endswith((".c", ".h", ".cpp", ".cc", ".rs")):
+            applicable.append(("pwn.file", "source code is eligible for static pwn triage"))
         if "web" in categories: applicable.append(("web.file", "web source or response indicators are present"))
         if categories == {"misc"}: applicable.append(("misc.file", "no more specific specialist category matched"))
         for operation, rationale in applicable:
@@ -458,11 +502,11 @@ def _initial_plan(root: Path, files: list[dict[str, Any]], selected: set[str], a
             if operation == "crypto.text" and not parameters["text"]:
                 continue
             priority = {"forensics.file": 100 if item["format"] in {"pcap_or_pcapng", "zip_or_apk"} else 75,
-                        "reverse_engineering.file": 95 if item["format"] in {"apk", "elf", "pe_or_dos"} else 70,
+                        "reverse_engineering.file": max(70, int(item.get("priority", 70))),
                         "reverse_engineering.native_tools": 83,
                         "web.file": 90, "crypto.text": 85, "pwn.file": 65, "misc.file": 40}.get(operation, 20)
             action = _make_action(item, operation, parameters, rationale, digest, priority=priority)
-            if operation in {"reverse_engineering.disassemble", "reverse_engineering.native_tools"}:
+            if operation in {"reverse_engineering.disassemble", "reverse_engineering.native_tools", "reverse_engineering.bash_recon"}:
                 action["requires_operation"] = "reverse_engineering.file"
                 action["requires_source_file"] = path
             actions.append(action)
@@ -575,6 +619,40 @@ def _handoff_actions(action: dict[str, Any], findings: list[dict[str, Any]], fil
     return output
 
 
+def _reverse_engineering_actions(action: dict[str, Any], result: Any,
+                                 files: list[dict[str, Any]], selected: set[str],
+                                 available: Any,
+                                 queued: set[tuple[str, str, str]],
+                                 visited: set[tuple[str, str, str]]) -> list[dict[str, Any]]:
+    if "reverse_engineering" not in selected or not isinstance(result, dict) or not result.get("success"):
+        return []
+    artifact = next((item for item in files if item["path"] == action["source_file"]), None)
+    if not artifact or artifact.get("binary_format") not in {"PE", "DOTNET", "ELF"}:
+        return []
+    if not available("reverse_engineering.disassemble"):
+        return []
+    evidence = " ".join(_leaf_strings(result.get("findings", []))).lower()
+    markers = ("flag", "password", "correct", "incorrect", "wrong", "validate",
+               "verify", "xor", "secret", "serial", "compare", "authentication")
+    matched = [marker for marker in markers if marker in evidence]
+    if not matched:
+        return []
+    digest = hashlib.sha256(
+        (artifact["sha256"] + "|validation-cues|" + "|".join(matched)).encode()
+    ).hexdigest()
+    follow_up = _make_action(
+        artifact, "reverse_engineering.disassemble", {"filename": artifact["path"]},
+        "Static strings or symbols suggest a validation routine; inspect bounded disassembly next",
+        digest, priority=105, handoff_from="reverse_engineering",
+        handoff_evidence_id=action.get("operation_id"),
+        requires_operation_id=action.get("operation_id"),
+        requires_operation="reverse_engineering.file",
+        strategy_evidence_files=[artifact["path"]],
+        strategy_fingerprint=digest,
+    )
+    return [] if _action_key(follow_up) in queued or _action_key(follow_up) in visited else [follow_up]
+
+
 def _leaf_strings(value: Any, limit: int = 200) -> list[str]:
     output: list[str] = []
     def visit(node: Any) -> None:
@@ -612,7 +690,21 @@ def _collect_candidates(store: dict[str, dict[str, Any]], result: Any, action: d
         if not isinstance(candidate, dict) or not isinstance(candidate.get("value"), str): continue
         value = candidate["value"]
         record = store.setdefault(value, {"value": value, "source_file": candidate.get("source_file", action["source_file"]), "evidence_sources": [], "candidate_extracted": True, "flag_format_status": "valid" if _FLAG.fullmatch(value) else "not_validated", "independently_reproduced": False, "challenge_checker_verified": False, "verification_status": "unverified"})
-        record["evidence_sources"].append({"operation": operation, "artifact_sha256": action["artifact_sha256"], "timestamp": _now(), "confidence": candidate.get("confidence"), "analysis_method": candidate.get("analysis_method")})
+        record["evidence_sources"].append({
+            "operation": operation, "artifact_sha256": action["artifact_sha256"],
+            "timestamp": _now(), "confidence": candidate.get("confidence"),
+            "analysis_method": candidate.get("analysis_method"),
+            "transformation": candidate.get("transformation"),
+            "parameters": candidate.get("parameters", {}),
+            "offset": candidate.get("offset"),
+        })
+        if candidate.get("transformation"):
+            record.setdefault("candidate_transformations", []).append({
+                "transformation": candidate["transformation"],
+                "parameters": candidate.get("parameters", {}),
+                "artifact_sha256": action["artifact_sha256"],
+                "verification_status": "unverified",
+            })
 
 
 def _mark_independent_candidates(candidates: dict[str, dict[str, Any]], trace: list[dict[str, Any]]) -> None:
@@ -623,7 +715,8 @@ def _mark_independent_candidates(candidates: dict[str, dict[str, Any]], trace: l
         item["status"] = "independently_reproduced" if item["independently_reproduced"] else ("format_validated_candidate" if item["flag_format_status"] == "valid" else "candidate_extracted")
 
 
-def _bound_result(result: Any, byte_limit: int) -> dict[str, Any]:
+def _bound_result(result: Any, byte_limit: int,
+                  candidate_verifier_sha256: str | None = None) -> dict[str, Any]:
     if not isinstance(result, dict):
         return {"success": False, "status": "malformed_result", "findings": [], "error": "operation returned a non-object result"}
     compact = json.dumps(result, ensure_ascii=True, default=str)
@@ -631,7 +724,19 @@ def _bound_result(result: Any, byte_limit: int) -> dict[str, Any]:
         return result
     result = json.loads(json.dumps(result, default=str))
     for key in ("findings", "candidate_flags", "candidates"):
-        if isinstance(result.get(key), list): result[key] = result[key][:32]
+        if not isinstance(result.get(key), list):
+            continue
+        values = result[key]
+        kept = values[:32]
+        if key == "candidate_flags" and candidate_verifier_sha256:
+            verified = next((item for item in values
+                if isinstance(item, dict) and isinstance(item.get("value"), str)
+                and hashlib.sha256(item["value"].encode("utf-8")).hexdigest()
+                == candidate_verifier_sha256.lower()), None)
+            if verified is not None and all(item.get("value") != verified["value"]
+                                            for item in kept if isinstance(item, dict)):
+                kept = kept[:31] + [verified]
+        result[key] = kept
     result["output_truncated"] = True
     limit = max(128, byte_limit // 8)
     _truncate_strings(result, limit)

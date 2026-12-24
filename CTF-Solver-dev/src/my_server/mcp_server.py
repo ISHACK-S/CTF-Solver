@@ -698,9 +698,20 @@ def setup_mcp_server(kali_client: KaliToolsClient) -> FastMCP:
         return kali_client.run_analysis(session_id, "reverse_engineering.file", {"filename": filename})
 
     @mcp.tool()
+    def discover_reverse_engineering_artifacts(session_id: str,
+                                               filenames: list[str] | None = None) -> Dict[str, Any]:
+        """Recursively inventory session artifacts, classify supported binary and source formats, and report embedded or related-file evidence without extracting or executing challenge code."""
+        return kali_client.run_analysis(session_id, "reverse_engineering.inventory", {"filenames": filenames})
+
+    @mcp.tool()
     def analyze_binary_with_native_tools(session_id: str, filename: str) -> Dict[str, Any]:
         """Run available GNU readelf and strings through the bounded Windows supervisor on a session-owned ELF/PE artifact. Missing tools are reported unsupported; no uploaded program is executed."""
         return kali_client.run_analysis(session_id, "reverse_engineering.native_tools", {"filename": filename})
+
+    @mcp.tool()
+    def run_bash_static_recon(session_id: str, filename: str) -> Dict[str, Any]:
+        """Run the fixed GNU readelf/strings sequence through a locally discovered Git Bash or MSYS2 Bash and the Windows supervisor. Only quoted artifact and executable argv values are passed; no uploaded code or caller-supplied shell script is executed."""
+        return kali_client.run_analysis(session_id, "reverse_engineering.bash_recon", {"filename": filename})
 
     @mcp.tool()
     def disassemble_ctf_artifact(session_id: str, filename: str) -> Dict[str, Any]:

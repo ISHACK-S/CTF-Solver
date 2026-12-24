@@ -8,24 +8,36 @@ from .crypto import analyze_crypto_pipeline
 from .forensics import analyze_forensics
 from .misc import analyze_misc
 from .pwn import analyze_pwn
-from .reverse_engineering import analyze_binary
+from .reverse_engineering import (analyze_binary, inspect_format, looks_binary,
+                                 _artifact_clues, _artifact_priority,
+                                 _embedded_artifacts, _strings,
+                                 build_artifact_relationships)
 from .web import analyze_web
 
 ENGINES={"crypto","forensics","reverse_engineering","pwn","web","misc"}
 MAX_FILES=256; MAX_TOTAL=256*1024*1024; MAX_PER_FILE=32*1024*1024
 
 def classify_file(path:Path, relative:str)->dict[str,Any]:
- size=path.stat().st_size
- with path.open("rb") as f: head=f.read(8192)
+ data=path.read_bytes()
+ size=len(data)
+ head=data[:8192]
  categories=set(); suffix=path.suffix.lower()
- if any(x in head for x in (b"\x7fELF",b"MZ")) or suffix in (".exe",".dll",".so",".elf",".o",".apk"): categories.add("reverse_engineering")
+ info=inspect_format(data,path.name)
+ file_format=info["format"] if info else "unknown_binary" if looks_binary(data,suffix) else "text_or_unknown"
+ if file_format in {"PE","DOTNET","ELF","APK","DEX","JAR","JAVA_CLASS","Unity IL2CPP global-metadata candidate"} or looks_binary(data,suffix) or suffix in (".py",".c",".h",".cpp",".cc",".rs",".java",".cs"):
+  categories.add("reverse_engineering")
  if head.startswith((b"PK\x03\x04",b"\x89PNG\r\n\x1a\n",b"\xff\xd8\xff",b"%PDF-",b"SQLite format 3\x00",b"\x1f\x8b",b"BZh",b"\xfd7zXZ\x00",b"GIF87a",b"GIF89a",b"BM")) or suffix in (".pcap",".pcapng",".png",".jpg",".jpeg",".gif",".bmp",".tif",".tiff",".zip",".tar",".gz",".bz2",".xz",".pdf",".docx",".dmp",".dd"):categories.add("forensics")
  if suffix in (".c",".h",".cpp",".cc",".rs") or (b"#include" in head and any(token in head for token in (b"gets(",b"strcpy(",b"printf("))):categories.add("pwn")
  if suffix in (".html",".htm",".js",".php",".py",".sql",".json") and any(token in head.lower() for token in (b"<html",b"<form",b"request",b"http",b"jwt",b"password",b"token")):categories.add("web")
  if suffix in (".txt",".cipher",".enc"):
   categories.update(("crypto","misc"))
  if not categories:categories.add("misc")
- return {"path":relative,"size":size,"sha256":hashlib.sha256(path.read_bytes()).hexdigest(),"categories":sorted(categories),"header_hex":head[:32].hex()}
+ strings=_strings(data[:4*1024*1024])[:100]
+ clues=_artifact_clues(path,strings,info)
+ embedded=_embedded_artifacts(data) if looks_binary(data,suffix) else []
+ return {"path":relative,"size":size,"sha256":hashlib.sha256(data).hexdigest(),"categories":sorted(categories),"header_hex":head[:32].hex(),
+         "format":file_format,"structural_clues":clues,"embedded_artifacts":embedded,
+         "priority":_artifact_priority(path,file_format,clues)}
 
 def analyze_challenge(workspace:Path, filenames:list[str]|None=None, engines:list[str]|None=None)->dict[str,Any]:
  root=workspace.resolve(strict=True)
@@ -44,7 +56,9 @@ def analyze_challenge(workspace:Path, filenames:list[str]|None=None, engines:lis
   requested=set(engines or ENGINES)
   if not requested<=ENGINES:return _error("invalid_arguments","unknown engine requested")
   classes=sorted({c for i in inventory for c in i["categories"]})
-  result={"success":True,"status":"analyzed","classification":classes,"inventory":inventory,"engine_results":{},"findings":[],"candidate_flags":[],"hypotheses":[{"category":c,"status":"selected","basis":"one or more artifact signature, extension, or content heuristics"} for c in classes],"rejected_approaches":[],"verification_status":"unverified"}
+  result={"success":True,"status":"analyzed","classification":classes,"inventory":inventory,
+          "artifact_relationships":build_artifact_relationships(inventory),"engine_results":{},
+          "findings":[],"candidate_flags":[],"hypotheses":[{"category":c,"status":"selected","basis":"one or more artifact signature, extension, or content heuristics"} for c in classes],"rejected_approaches":[],"verification_status":"unverified"}
   dispatch={"crypto":lambda p,n: analyze_crypto_pipeline(p.read_text(encoding="utf-8",errors="replace")[:65536],n,max_depth=3,max_nodes=48),"forensics":lambda p,n:analyze_forensics(p,n),"reverse_engineering":lambda p,n:analyze_binary(p,n),"pwn":lambda p,n:analyze_pwn(p,n),"web":lambda p,n:analyze_web(p,n),"misc":lambda p,n:analyze_misc(p,n)}
   for engine in sorted(requested):
    rows=[]

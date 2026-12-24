@@ -61,6 +61,11 @@ def discover_engine(path: str | None = None) -> ExecutionEngine:
         supported = executable is not None and not (linux_only and _is_windows()) and not batch_wrapper
         reason = "" if supported else ("Linux-only operation is not enabled in the Windows engine" if linux_only and _is_windows() else "Batch wrappers are disabled because they require a command interpreter" if batch_wrapper else "Executable not found on PATH")
         capabilities[name] = ToolCapability(name, executable, supported, (), reason)
+    bash_executable = _find_bash(path)
+    capabilities["bash"] = ToolCapability(
+        "bash", bash_executable, bool(bash_executable), (),
+        "" if bash_executable else "Compatible Git Bash or MSYS2 Bash executable not found",
+    )
 
     operations: dict[str, Operation] = {
         "nmap.scan": Operation("nmap.scan", "nmap", _nmap_arguments, timeout_seconds=120, validate=_validate_nmap,
@@ -85,6 +90,12 @@ def discover_engine(path: str | None = None) -> ExecutionEngine:
         "objdump.disassemble": Operation("objdump.disassemble", "objdump", _objdump_arguments,
             timeout_seconds=20, validate=lambda p: _validate_path(p["path"]), input_parameter="path",
             output_limit_bytes=256 * 1024, output_disk_limit_bytes=4 * 1024 * 1024),
+        "bash.version": Operation("bash.version", "bash", lambda _p: ["--version"],
+            timeout_seconds=10, output_limit_bytes=8192),
+        "bash.static_recon": Operation("bash.static_recon", "bash",
+            lambda p: _bash_static_recon_arguments(p, capabilities),
+            timeout_seconds=30, validate=lambda p: _validate_path(p["path"]),
+            input_parameter="path", output_limit_bytes=512 * 1024, process_limit=4),
         "readelf.inspect": Operation("readelf.inspect", "readelf", _readelf_arguments,
             timeout_seconds=20, validate=lambda p: _validate_path(p["path"]), input_parameter="path",
             output_limit_bytes=512 * 1024),
@@ -140,6 +151,33 @@ def _readelf_arguments(parameters: Mapping[str, object]) -> list[str]:
 
 def _strings_arguments(parameters: Mapping[str, object]) -> list[str]:
     return ["-a", "-n", "4", "-t", "x", str(_validate_path(parameters["path"]))]
+
+
+def _bash_static_recon_arguments(parameters: Mapping[str, object],
+                                 capabilities: Mapping[str, ToolCapability]) -> list[str]:
+    path = _validate_path(parameters["path"])
+    readelf = capabilities.get("readelf")
+    strings = capabilities.get("strings")
+    if not readelf or not readelf.supported or not readelf.executable:
+        raise ValueError("the Bash static workflow requires a discovered GNU readelf")
+    if not strings or not strings.supported or not strings.executable:
+        raise ValueError("the Bash static workflow requires discovered GNU strings")
+    script = (
+        "printf '%s\\n' '[readelf]'; "
+        "\"$1\" -h -S -s -r -d -- \"$3\"; readelf_status=$?; "
+        "printf '%s\\n' '[strings]'; "
+        "\"$2\" -a -n 4 -t x -- \"$3\"; strings_status=$?; "
+        "[ \"$readelf_status\" -eq 0 ] && [ \"$strings_status\" -eq 0 ]"
+    )
+    return ["--noprofile", "--norc", "-c", script, "ctf-static-recon",
+            _msys_path(readelf.executable), _msys_path(strings.executable), _msys_path(path)]
+
+
+def _msys_path(value: str | Path) -> str:
+    windows_path = Path(value).resolve(strict=True).as_posix()
+    if len(windows_path) >= 3 and windows_path[1:3] == ":/":
+        return f"/{windows_path[0].lower()}{windows_path[2:]}"
+    return windows_path
 
 
 def _7zip_list_arguments(parameters: Mapping[str, object]) -> list[str]:
@@ -219,3 +257,31 @@ def _operations_by_tool(operations: Mapping[str, Operation]) -> dict[str, tuple[
 def _is_windows() -> bool:
     import os
     return os.name == "nt"
+
+
+def _find_bash(path: str | None) -> str | None:
+    import os
+
+    candidates = []
+    from_path = shutil.which("bash", path=path)
+    if from_path:
+        candidates.append(Path(from_path))
+    if _is_windows():
+        program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+        candidates.extend((
+            Path(program_files) / "Git" / "bin" / "bash.exe",
+            Path(program_files) / "Git" / "usr" / "bin" / "bash.exe",
+            Path(os.environ.get("SystemDrive", "C:") + r"\msys64\usr\bin\bash.exe"),
+            Path(os.environ.get("SystemDrive", "C:") + r"\tools\msys64\usr\bin\bash.exe"),
+        ))
+    for candidate in candidates:
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError:
+            continue
+        if not resolved.is_file():
+            continue
+        if _is_windows() and resolved.parent.name.casefold() == "system32":
+            continue
+        return str(resolved)
+    return None
