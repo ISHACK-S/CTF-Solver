@@ -14,6 +14,19 @@ import requests
 
 from mcp.server.fastmcp import FastMCP
 from ctf_solver.credentials import load_or_create_token
+from ctf_solver.application import CtfSolverApplication
+from ctf_solver.contracts import (
+    AppError,
+    ArtifactDeleteRequest,
+    ArtifactDownloadRequest,
+    ArtifactListRequest,
+    ArtifactUploadRequest,
+    CreateSessionRequest,
+    DeleteSessionRequest,
+    ErrorKind,
+    GetSessionRequest,
+    ListSessionsRequest,
+)
 
 def _configure_logging(debug: bool = False) -> None:
     """Route server diagnostics to stderr, never MCP stdio protocol stdout."""
@@ -23,6 +36,13 @@ def _configure_logging(debug: bool = False) -> None:
         handlers=[logging.StreamHandler(sys.stderr)],
         force=True,
     )
+
+
+def _application_error_response(error: AppError) -> Dict[str, Any]:
+    status = error.kind.value
+    if error.kind == ErrorKind.QUOTA_EXCEEDED and "individual upload size limit" in error.message:
+        status = "upload_too_large"
+    return {"success": False, "status": status, "error": error.message}
 
 
 _configure_logging()
@@ -158,12 +178,16 @@ class KaliToolsClient:
         """
         return self.safe_get("health")
 
-def setup_mcp_server(kali_client: KaliToolsClient) -> FastMCP:
+def setup_mcp_server(
+    kali_client: KaliToolsClient,
+    application: Optional[CtfSolverApplication] = None,
+) -> FastMCP:
     """
     Set up the MCP server with all tool functions
     
     Args:
         kali_client: Initialized KaliToolsClient
+        application: Optional shared application core; omitted for legacy HTTP-backed startup
         
     Returns:
         Configured FastMCP instance
@@ -498,6 +522,12 @@ def setup_mcp_server(kali_client: KaliToolsClient) -> FastMCP:
         Returns:
             Session ID for authenticated local artifact operations
         """
+        if application is not None:
+            try:
+                session = application.create_session(CreateSessionRequest())
+            except AppError as error:
+                return _application_error_response(error)
+            return {"success": True, "session_id": session.session_id}
         return kali_client.safe_post("api/session/create", {"user_id": user_id})
 
     @mcp.tool(annotations={
@@ -572,6 +602,20 @@ def setup_mcp_server(kali_client: KaliToolsClient) -> FastMCP:
         Returns:
             File path, size, and upload status
         """
+        if application is not None:
+            try:
+                uploaded = application.upload_artifact(ArtifactUploadRequest(
+                    session_id=session_id,
+                    filename=filename,
+                    content_base64=content_base64,
+                ))
+            except AppError as error:
+                return _application_error_response(error)
+            return {
+                "success": uploaded.success,
+                "filename": uploaded.artifact.filename,
+                "size": uploaded.artifact.size,
+            }
         return kali_client.safe_post("api/file/upload", {
             "session_id": session_id,
             "filename": filename,
@@ -747,6 +791,17 @@ def setup_mcp_server(kali_client: KaliToolsClient) -> FastMCP:
     @mcp.tool()
     def get_challenge_context(session_id: str) -> Dict[str, Any]:
         """Retrieve the persistent challenge context, findings, analysis history, and verification state for a session."""
+        if application is not None:
+            try:
+                session = application.get_session(GetSessionRequest(session_id=session_id))
+            except AppError as error:
+                return _application_error_response(error)
+            return {
+                "success": True,
+                "session_id": session.session_id,
+                "challenge_context": session.challenge_context,
+                "active_web_history": session.active_web_history or [],
+            }
         return kali_client.safe_get(f"api/session/{session_id}/context")
 
     @mcp.tool(annotations={
@@ -766,26 +821,73 @@ def setup_mcp_server(kali_client: KaliToolsClient) -> FastMCP:
         Returns:
             List of files with name, size, permissions, and modification time
         """
+        if application is not None:
+            try:
+                result = application.list_artifacts(ArtifactListRequest(session_id=session_id))
+            except AppError as error:
+                return _application_error_response(error)
+            return {
+                "success": True,
+                "artifacts": [
+                    {"filename": item.filename, "size": item.size}
+                    for item in result.artifacts
+                ],
+            }
         return kali_client.safe_post("api/file/list", {"session_id": session_id})
 
     @mcp.tool()
     def download_session_artifact(session_id: str, filename: str) -> Dict[str, Any]:
         """Download an artifact owned by the current local user."""
+        if application is not None:
+            try:
+                artifact = application.download_artifact(ArtifactDownloadRequest(
+                    session_id=session_id,
+                    filename=filename,
+                ))
+            except AppError as error:
+                return _application_error_response(error)
+            return {
+                "success": True,
+                "filename": artifact.filename,
+                "size": artifact.size,
+                "content": artifact.content_base64,
+            }
         return kali_client.safe_post("api/file/download", {"session_id": session_id, "filename": filename})
 
     @mcp.tool()
     def delete_session_artifact(session_id: str, filename: str) -> Dict[str, Any]:
         """Delete an artifact from an owned session."""
+        if application is not None:
+            try:
+                application.delete_artifact(ArtifactDeleteRequest(
+                    session_id=session_id,
+                    filename=filename,
+                ))
+            except AppError as error:
+                return _application_error_response(error)
+            return {"success": True, "status": "deleted"}
         return kali_client.safe_post("api/artifacts/delete", {"session_id": session_id, "filename": filename})
 
     @mcp.tool()
     def delete_analysis_session(session_id: str) -> Dict[str, Any]:
         """Delete an owned session and its stored artifacts."""
+        if application is not None:
+            try:
+                application.delete_session(DeleteSessionRequest(session_id=session_id))
+            except AppError as error:
+                return _application_error_response(error)
+            return {"success": True, "status": "deleted"}
         return kali_client.safe_post("api/sessions/delete", {"session_id": session_id})
 
     @mcp.tool()
     def list_analysis_sessions() -> Dict[str, Any]:
         """List sessions owned by the local MCP service identity."""
+        if application is not None:
+            try:
+                result = application.list_sessions(ListSessionsRequest())
+            except AppError as error:
+                return _application_error_response(error)
+            return {"success": result.success, "sessions": result.sessions}
         return kali_client.safe_get("api/sessions")
 
     # ========================================================================
@@ -3062,7 +3164,10 @@ ganache-cli --fork mainnet_url
 
     return mcp
 
-def create_server(config: dict = None) -> FastMCP:
+def create_server(
+    config: dict = None,
+    application: Optional[CtfSolverApplication] = None,
+) -> FastMCP:
     """
     Factory function for Smithery deployment.
     Reads configuration from environment variables or config dict.
@@ -3101,7 +3206,7 @@ def create_server(config: dict = None) -> FastMCP:
                 logger.warning(f"Missing tools: {', '.join(missing_tools)}")
 
     # Set up and return the MCP server
-    return setup_mcp_server(kali_client)
+    return setup_mcp_server(kali_client, application=application)
 
 class StderrArgumentParser(argparse.ArgumentParser):
     def print_help(self, file=None):

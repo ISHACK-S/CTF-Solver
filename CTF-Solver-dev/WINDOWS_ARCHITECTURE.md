@@ -25,6 +25,14 @@ Analysis operations return JSON-compatible results with a success/status value, 
 
 The service persists challenge context per authenticated session. It includes challenge ID, original and extracted relative file paths, SHA-256 hashes, intake reconnaissance, selected engine names, operation history, findings, candidate flags, and verification status. It does not expose host workspace paths.
 
+## MCP application-core adapter boundary
+
+`setup_mcp_server(kali_client, application=...)` and `create_server(..., application=...)` accept an explicitly shared `CtfSolverApplication`. When provided, the session and artifact tools (create/get/list/delete session; upload/list/download/delete artifact) call that instance and translate canonical results to the existing MCP response fields. The legacy `user_id` input remains informational and never selects session ownership. The injected application is not constructed by MCP, so its `SessionStore` and owner policy remain explicit.
+
+The existing standalone MCP startup does not inject an application: it remains an HTTP client of the separately hosted execution service. This preserves current startup and shared process-local service state rather than constructing a competing MCP-side store. A co-hosted deployment can pass the same application instance to MCP; the standalone HTTP service still owns its existing routes and runtime managers.
+
+Specialist and runtime MCP tools have not migrated in this phase. Crypto, Forensics, Reverse Engineering, Pwn, offline Web, and Misc analysis tools currently dispatch through `KaliToolsClient.run_analysis` to the authenticated analysis route. Nmap and registered external-tool operations use `run_operation` and the existing service/supervisor path. Browser and TCP tools use `scoped_web_call` and service-owned browser/TCP managers. Future migrations must preserve those supervisor, target-scope, session-ownership, runtime-lease, and cancellation boundaries; the current application facade does not replace the live Browser/TCP runtime or its cancellation ownership.
+
 ## Implemented analysis operations
 
 | Operation | Current behavior | Important limits |
