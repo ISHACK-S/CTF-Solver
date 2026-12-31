@@ -66,10 +66,12 @@ class WindowsSupervisorTests(unittest.TestCase):
     def test_child_process_is_killed_with_parent_job(self):
         child = "import time;time.sleep(60)"
         code = "import subprocess,sys,time;p=subprocess.Popen([sys.executable,'-c',sys.argv[1]]);print(p.pid,flush=True);time.sleep(60)"
-        op = Operation("synthetic", "python", lambda _p: ["-c", code, child], timeout_seconds=.6)
+        op = Operation("synthetic", "python", lambda _p: ["-c", code, child], timeout_seconds=3)
         result = self.engine(op).run("synthetic", {})
         self.assertEqual("timeout", result["status"], result)
-        child_pid = int(result["stdout"].strip().splitlines()[0])
+        output = result["stdout"].strip()
+        self.assertTrue(output, f"parent did not report child PID before timeout: {result!r}")
+        child_pid = int(output.splitlines()[0])
         self.assertTrue(_process_is_signaled(child_pid), f"child process {child_pid} remained alive")
 
     def test_process_count_limit_is_enforced(self):

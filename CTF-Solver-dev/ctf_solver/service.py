@@ -28,6 +28,7 @@ from .contracts import (
     ListSessionsRequest,
 )
 from .registry import discover_engine
+from .rest_api import RestAPIAdapter
 from .sessions import SessionStore
 from .intake import inspect_challenge_archive, IntakeError
 from .credentials import load_or_create_token
@@ -101,11 +102,23 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
         cls.browser_manager.cancel_session(session_id)
 
     def do_GET(self) -> None:
-        if urlparse(self.path).path != "/health" and not self._authorized():
+        path = urlparse(self.path).path
+        is_rest = path == "/api/v1" or path.startswith("/api/v1/")
+        if path != "/health" and not self._authorized():
+            if is_rest:
+                self._write_rest_response(RestAPIAdapter._error_response(
+                    ErrorKind.AUTHORIZATION_FAILED,
+                    "Bearer token required",
+                    status_code=401,
+                ))
+                return
             self._write_json(401, {"success": False, "status": "unauthorized", "error": "Bearer token required"})
             return
-        if urlparse(self.path).path == "/health":
+        if path == "/health":
             self._write_json(200, {"status": "healthy", "platform": "windows-native"})
+            return
+        if is_rest:
+            self._write_rest_response(self.get_composition().rest_api.handle("GET", self.path))
             return
         if urlparse(self.path).path == "/api/capabilities":
             self._write_json(200, {
@@ -218,10 +231,51 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
         self._write_json(404, {"error": "Not found"})
 
     def do_POST(self) -> None:
+        path = urlparse(self.path).path
+        is_rest = path == "/api/v1" or path.startswith("/api/v1/")
         if not self._authorized():
+            if is_rest:
+                self._write_rest_response(RestAPIAdapter._error_response(
+                    ErrorKind.AUTHORIZATION_FAILED,
+                    "Bearer token required",
+                    status_code=401,
+                ))
+                return
             self._write_json(401, {"success": False, "status": "unauthorized", "error": "Bearer token required"})
             return
-        path = urlparse(self.path).path
+        if is_rest:
+            rest_parts = path.strip("/").split("/")
+            is_bodyless_cancel = (
+                len(rest_parts) == 7
+                and rest_parts[:3] == ["api", "v1", "sessions"]
+                and rest_parts[4] == "investigations"
+                and rest_parts[6] == "cancel"
+                and self.headers.get("Content-Length", "0") == "0"
+            )
+            if is_bodyless_cancel:
+                body = None
+            else:
+                try:
+                    content_length = int(self.headers.get("Content-Length", "0"))
+                    if content_length > MAX_REQUEST_BYTES:
+                        self._write_rest_response(RestAPIAdapter._error_response(
+                            ErrorKind.QUOTA_EXCEEDED,
+                            "Request body exceeds the configured size limit",
+                            status_code=413,
+                        ))
+                        return
+                    body = self._read_json()
+                except (ValueError, json.JSONDecodeError):
+                    self._write_rest_response(RestAPIAdapter._error_response(
+                        ErrorKind.INVALID_ARGUMENTS,
+                        "Invalid JSON object or request size",
+                        status_code=400,
+                    ))
+                    return
+            self._write_rest_response(
+                self.get_composition().rest_api.handle("POST", self.path, body)
+            )
+            return
         if path == "/api/tools/nmap":
             body = self._body_or_error()
             if body is not None:
@@ -640,6 +694,24 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
         except (ValueError, json.JSONDecodeError):
             self._write_json(400, {"error": "Invalid JSON request"})
 
+    def do_DELETE(self) -> None:
+        path = urlparse(self.path).path
+        is_rest = path == "/api/v1" or path.startswith("/api/v1/")
+        if not self._authorized():
+            if is_rest:
+                self._write_rest_response(RestAPIAdapter._error_response(
+                    ErrorKind.AUTHORIZATION_FAILED,
+                    "Bearer token required",
+                    status_code=401,
+                ))
+                return
+            self._write_json(401, {"success": False, "status": "unauthorized", "error": "Bearer token required"})
+            return
+        if is_rest:
+            self._write_rest_response(self.get_composition().rest_api.handle("DELETE", self.path))
+            return
+        self._write_json(404, {"error": "Not found"})
+
     def _read_json(self, max_bytes: int = MAX_REQUEST_BYTES) -> dict[str, Any]:
         length = int(self.headers.get("Content-Length", "0"))
         if length <= 0 or length > max_bytes:
@@ -736,6 +808,16 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(encoded)
+
+    def _write_rest_response(self, response: Any) -> None:
+        self.send_response(response.status_code)
+        self.send_header("Content-Type", response.content_type)
+        self.send_header("Content-Length", str(len(response.body)))
+        self.send_header("Cache-Control", "no-store")
+        for name, value in response.headers.items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(response.body)
 
     def _record_network_event(self, session_id: str, event: dict[str, Any]) -> None:
         record = self.sessions.get(session_id, "local")

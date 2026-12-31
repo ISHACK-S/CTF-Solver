@@ -1,22 +1,15 @@
 # Windows-native CTF Solver architecture
 
 ```text
-MCP client
-  -> MCP tool handlers (typed arguments and structured results)
-  -> authenticated local HTTP client
-  -> loopback-only service (127.0.0.1)
-       -> authenticated session/artifact store
-       -> challenge intake and bounded ZIP extraction
-       -> persistent challenge context (recon, hashes, hypotheses, history, findings, candidates)
-       -> bounded multi-engine orchestrator (multi-label classification, dispatch, dedupe, limits)
-            -> Crypto | Forensics | Reverse Engineering | Pwn | Web | Misc
-       -> typed specialist operation registry
-            -> Crypto pipeline (bounded encoding graph -> scoring -> cipher-family dispatch)
-                 -> XOR / repeating XOR / classical / RSA / optional Z3 adapter
-            -> Forensics engine (bounded signature and metadata inspection)
-       -> separately registered Windows executable operations
-            -> dedicated per-operation temporary workspace and staged read-only input
-            -> Windows Job Object supervisor (suspended launch, wall/CPU time, memory, process, and output limits)
+MCP client -> MCP adapter -> legacy authenticated HTTP service (standalone) -----+
+REST agent -> authenticated /api/v1 REST adapter --------------------------------+
+CLI remote -> REST client -> authenticated /api/v1 REST adapter -----------------+-> ApplicationComposition
+CLI local -> CLI adapter --------------------------------------------------------+      -> CtfSolverApplication
+                                                                                         -> one SessionStore / lifecycle
+                                                                                         -> challenge intake / analysis
+                                                                                         -> bounded specialist engines
+                                                                                         -> Browser/TCP runtime owners
+                                                                                         -> Windows Job Object supervisor
 ```
 
 ## Analysis contract
@@ -30,6 +23,38 @@ The service persists challenge context per authenticated session. It includes ch
 `setup_mcp_server(kali_client, application=...)` and `create_server(..., application=...)` accept an explicitly shared `CtfSolverApplication`. When provided, the session and artifact tools (create/get/list/delete session; upload/list/download/delete artifact) call that instance and translate canonical results to the existing MCP response fields. The legacy `user_id` input remains informational and never selects session ownership. The injected application is not constructed by MCP, so its `SessionStore` and owner policy remain explicit.
 
 The existing standalone MCP startup does not inject an application: it remains an HTTP client of the separately hosted execution service. This preserves current startup and shared process-local service state rather than constructing a competing MCP-side store. A co-hosted deployment can pass the same application instance to MCP; the standalone HTTP service still owns its existing routes and runtime managers.
+
+## Versioned REST adapter
+
+`ctf_solver.rest_api.RestAPIAdapter` is the HTTP-independent transport adapter. Each `ApplicationComposition` creates one adapter around its existing `CtfSolverApplication`; `ExecutionRequestHandler` dispatches `/api/v1/` requests to it after the existing bearer-token check. It uses the service's existing loopback binding and maximum JSON request size. Legacy `/api/...` endpoints remain on their prior handlers and retain their prior response shapes. Co-hosted adapters must use the same composition/application; separately launched processes do not share in-memory state.
+
+REST exposes these canonical operation families under `/api/v1/`:
+
+| Route | Canonical operation |
+| --- | --- |
+| `GET /capabilities` | Application capability inventory, analysis operation registry/policies, registered tools and supervisor capabilities |
+| `POST /sessions`, `GET /sessions`, `GET/DELETE /sessions/{id}` | Session create/list/get/delete |
+| `POST /sessions/{id}/intake`, `POST /sessions/{id}/inspection` | Challenge intake and inspection |
+| `POST /sessions/{id}/analysis` | Registered analysis execution |
+| `POST /sessions/{id}/investigations` | Bounded asynchronous wrapper around canonical investigation start |
+| `GET /sessions/{id}/investigations/{investigation_id}`; `POST .../{investigation_id}/cancel` | Investigation status and cancellation |
+| `POST/GET /sessions/{id}/artifacts`; `GET/DELETE /sessions/{id}/artifacts/{relative_filename}` | Artifact upload/list/download/delete |
+| `GET /sessions/{id}/reports/{relative_filename}` | Session-owned report download |
+| `POST /candidates/verify` | Canonical candidate/digest verification |
+
+JSON input fields follow the canonical contract dataclasses, including `contract_version` compatibility. Session IDs in request bodies must match their URL. Artifact inputs use canonical base64 content; downloads return bytes with `application/octet-stream`. JSON errors use `contract_version`, `success: false`, `status`, and a redacted `error`, with corresponding HTTP status codes. Capability data is read from the application inventory and authoritative analysis-operation registry rather than maintaining a separate analysis/tool list in the REST adapter.
+
+Investigations are submitted to a composition-owned adapter worker pool (four workers, bounded active queue). `202 Accepted` includes an operation ID and status URL; polling/cancellation uses the same application state. Work and status are in-process and are not durable across service restart. Application/session deletion cancels queued adapter work and signals running investigation cancellation before session leases drain. Composition shutdown cancels work and shuts down the worker pool before closing Browser/TCP resources. REST does not publish direct executable or Nmap invocation. A live `target_url` investigation requires the existing authorized web runtime; the canonical application call used here has no web runtime and reports `scope_blocked` rather than performing an unscoped request.
+
+The REST API reuses the service's bearer token and fixed `"local"` principal. It is intentionally limited to the local logged-in user and loopback; the token is not retrievable from an API endpoint. A caller running as an external AI agent must receive it through a trusted local launcher. This adapter does not provide multi-tenant identity, remote hosting, or arbitrary shell access. Analysis inputs continue through the registered application operations; registered executable availability in discovery does not mean direct executable invocation is exposed by REST. REST adds no direct Nmap, process, filesystem, or network-scope bypass.
+
+## CLI application adapter
+
+`ctf_solver.cli` is the command-line adapter. Local mode receives or creates one `ApplicationComposition`, then invokes its `CtfSolverApplication` with canonical request contracts; it does not instantiate a second `SessionStore` or duplicate analysis/session rules. Remote mode translates the same command contracts to the versioned REST endpoints and uses the existing bearer-authenticated service. The CLI module depends on the application contracts and transports, while the application core remains independent of CLI, REST, HTTP, and MCP.
+
+Local investigations call the synchronous core operation and return its final result before the command exits. Remote investigations use the REST adapter's bounded asynchronous queue and return an operation ID for later `status` and `cancel` commands. JSON mode emits a single structured document on stdout; progress and human diagnostics use stderr. Exit codes distinguish usage/input errors, application/API failures, remote connectivity/protocol errors, and local file errors.
+
+From a checkout, use `python -m ctf_solver.cli` with the repository root on `PYTHONPATH`. The current `uv_build` configuration packages only `src/my_server`, not the root-level `ctf_solver` package, so no installed `ctf-solver` script is declared: adding one would create a console launcher whose target is missing from the wheel. Packaging needs a coordinated source-layout change before an installed command can be advertised. Separate CLI processes do not share live Python objects with the service; local session persistence is provided by the configured store, while remote mode talks to the service's actual in-process composition.
 
 `ctf_solver.composition.ApplicationComposition` is the explicit service composition root. It owns or accepts one `SessionStore`, constructs/reuses one application and execution engine, and accepts the Browser, TCP, and network-limiter runtimes. `ExecutionRequestHandler.configure_composition` binds those same instances to the existing HTTP routes; `get_composition` wraps the handler's existing class-level instances when the normal service entry point starts. In composed service mode, HTTP session and artifact routes delegate to the application and translate responses without changing endpoint paths or fields; other legacy routes continue to use the same composed store/runtime. Application deletion cancels investigation/browser work before waiting on the session's operation leases, then closes browser/TCP state and clears rate-limit state after deletion. Expiry reconciliation preserves expired sessions with active leases, protects active TCP operations from idle cleanup, and cleans runtime state for actual orphans. Shutdown signals active investigation/browser cancellation, stops cleanup, and closes TCP/browser resources. Cleanup errors are surfaced to the caller or logged by the cleanup worker rather than reported as success.
 

@@ -1,6 +1,6 @@
 # CTF-Solver
 
-CTF-Solver is a Windows-first, local CTF investigation platform. It accepts challenge archives, isolates authenticated sessions, inventories artifacts, runs bounded specialist analysis, and exposes the workflow through MCP. It is an investigation assistant, not an unrestricted autonomous exploitation system.
+CTF-Solver is a Windows-first, local CTF investigation platform. It accepts challenge archives, isolates authenticated sessions, inventories artifacts, runs bounded specialist analysis, and exposes the workflow through MCP and a versioned REST API. It is an investigation assistant, not an unrestricted autonomous exploitation system.
 
 Findings are evidence and hypotheses. Candidate flags are not claimed to be correct until independently verified by a caller-provided SHA-256 digest or a separate trusted validation workflow.
 
@@ -37,13 +37,116 @@ The MCP server exposes typed tools for:
 
 The preferred transport is MCP stdio. The HTTP service and MCP server communicate only over loopback in supported local use.
 
+### REST API
+
+The authenticated REST adapter is served by the existing local service and calls the same `CtfSolverApplication` used by the shared composition. It does not construct a second session store or specialist engine.
+
+Start the service from the repository root:
+
+```powershell
+$env:PYTHONPATH = "$PWD\src;$PWD"
+.\.venv\Scripts\python.exe -m ctf_solver.service --host 127.0.0.1 --port 5000
+```
+
+The base URL is `http://127.0.0.1:5000/api/v1/`. Every route requires the existing `Authorization: Bearer <token>` header. The service remains loopback-only; a caller must run locally and receive the token through a trusted, same-user provisioning mechanism. The API does not provide a token-retrieval endpoint. Do not expose the service to a network or place the token in source control or logs.
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /capabilities` | Discover application, analysis, registered-tool and supervisor capabilities |
+| `POST /sessions`; `GET /sessions` | Create or list sessions |
+| `GET /sessions/{session_id}`; `DELETE /sessions/{session_id}` | Retrieve or delete a session |
+| `POST /sessions/{session_id}/intake` | Intake a base64-encoded challenge archive |
+| `POST /sessions/{session_id}/inspection` | Inspect uploaded challenge artifacts |
+| `POST /sessions/{session_id}/analysis` | Run a registered application analysis operation |
+| `POST /sessions/{session_id}/investigations` | Queue an investigation; responds `202` with an investigation ID and status URL |
+| `GET /sessions/{session_id}/investigations/{investigation_id}` | Poll the investigation |
+| `POST /sessions/{session_id}/investigations/{investigation_id}/cancel` | Request cancellation |
+| `POST /sessions/{session_id}/artifacts` | Upload an artifact using canonical base64 input |
+| `GET /sessions/{session_id}/artifacts` | List artifacts |
+| `GET` or `DELETE /sessions/{session_id}/artifacts/{relative_filename}` | Download bytes or delete an artifact |
+| `GET /sessions/{session_id}/reports/{relative_filename}` | Download a session report as bytes |
+| `POST /candidates/verify` | Verify a candidate against a caller-supplied SHA-256 digest |
+
+JSON request bodies use the corresponding version-1 canonical contract fields and accept `contract_version: "1.0"` (the field is optional on input). For example:
+
+```json
+{
+  "session_id": "SESSION_UUID",
+  "filename": "challenge.zip",
+  "content_base64": "UEsDB..."
+}
+```
+
+For example, `POST /sessions` with `{}` returns `201 Created` and:
+
+```json
+{
+  "session_id": "SESSION_UUID",
+  "created_at": null,
+  "success": true,
+  "contract_version": "1.0"
+}
+```
+
+Session-scoped bodies must identify the same session as the URL. Artifact names are normalized, session-relative paths; traversal, drive/UNC paths and link-parent escapes are rejected by the existing session store. Upload and storage quotas and the service's 48 MiB request-body limit still apply. Binary artifact/report responses use `application/octet-stream` and a safe `Content-Disposition` filename; list and upload responses remain JSON. Errors have a stable JSON shape: `contract_version`, `success: false`, `status`, and a redacted `error` message, with standard HTTP status codes. Investigation state and queued tasks are process-local and are not durable across a service restart. REST does not expose a direct executable/Nmap endpoint. Live `target_url` investigation requires the existing authorized web runtime; the application-core REST path has no such runtime and reports `scope_blocked` rather than performing an unscoped request.
+
+An ordinary local HTTP client can use the API without MCP-specific libraries. The token below must be injected by a trusted local launcher; it is deliberately not fetched from the API:
+
+```python
+import os
+import requests
+
+base = "http://127.0.0.1:5000/api/v1"
+headers = {"Authorization": f"Bearer {os.environ['CTF_SOLVER_TOKEN']}"}
+session = requests.post(f"{base}/sessions", json={}, headers=headers).json()
+capabilities = requests.get(f"{base}/capabilities", headers=headers).json()
+```
+
+An MCP adapter and REST adapter hosted with one `ApplicationComposition` share its application, session store, and lifecycle/runtime owners. The normal standalone MCP process continues to use the existing authenticated HTTP service; separate processes do not implicitly share Python objects.
+
+### CLI
+
+The CLI is available from a source checkout using the existing project interpreter; it adds no dependencies:
+
+```powershell
+Set-Location C:\path\to\CTF-Solver-dev
+$env:PYTHONPATH = "$PWD\src;$PWD"
+.\.venv\Scripts\python.exe -m ctf_solver.cli --help
+```
+
+The local mode creates an `ApplicationComposition` for the invocation and calls its `CtfSolverApplication` directly. Examples:
+
+```powershell
+.\.venv\Scripts\python.exe -m ctf_solver.cli sessions create
+.\.venv\Scripts\python.exe -m ctf_solver.cli challenge intake SESSION_ID .\challenge.zip --json
+.\.venv\Scripts\python.exe -m ctf_solver.cli artifacts list SESSION_ID
+.\.venv\Scripts\python.exe -m ctf_solver.cli analysis run SESSION_ID crypto.text --parameters '{"text":"ciphertext"}' --json
+.\.venv\Scripts\python.exe -m ctf_solver.cli investigations start SESSION_ID --engine crypto
+.\.venv\Scripts\python.exe -m ctf_solver.cli investigations status SESSION_ID INVESTIGATION_UUID
+.\.venv\Scripts\python.exe -m ctf_solver.cli verify candidate 'flag{example}' --sha256 SHA256_HEX
+.\.venv\Scripts\python.exe -m ctf_solver.cli reports get SESSION_ID report.json --output .\report.json
+```
+
+Remote mode uses the existing `/api/v1/` REST adapter and bearer authentication; it does not create another local application or session store. Supply the token in `CTF_SOLVER_TOKEN` through a trusted launcher (or enter it at the hidden interactive prompt); tokens are never accepted as command-line arguments. A remote URL can be set with `--api-url` or `CTF_SOLVER_URL`:
+
+```powershell
+$env:CTF_SOLVER_TOKEN = '<securely injected token>'
+.\.venv\Scripts\python.exe -m ctf_solver.cli --mode remote --api-url https://solver.example/api/v1 sessions list --json
+```
+
+The service remains loopback-only by default. Remote use requires a deliberately configured, authenticated network path such as a trusted tunnel or reverse proxy; do not bind the service to an untrusted interface. The CLI emits one JSON value on stdout with `--json`; human progress and errors go to stderr, while JSON-mode errors remain structured JSON on stdout. Exit codes are `0` success, `2` invalid command/input, `3` application/API failure, `4` remote connection/protocol failure, and `5` local file failure. Local investigation calls use the core's synchronous operation; remote investigation start returns the REST `202 Accepted` operation ID for subsequent status/cancel commands.
+
+The current `pyproject.toml` configures `uv_build` to package only `src/my_server`, while the application core lives in the repository-root `ctf_solver` package. A `ctf-solver` installed console entry point would therefore target an unshipped package. The project configuration is intentionally left unchanged; use the checkout-based `python -m ctf_solver.cli` command until packaging is aligned without disrupting the existing MCP package.
+
 ## Architecture
 
 ```text
 MCP host
-  -> MCP stdio/server tools
-  -> authenticated loopback HTTP client
-  -> session store and challenge intake
+  -> MCP adapter
+  -> authenticated loopback HTTP client (standalone) or shared application injection (co-hosted)
+REST agent
+  -> authenticated /api/v1 REST adapter
+  -> shared CtfSolverApplication and SessionStore
   -> multi-specialist investigation engine
   -> typed operation registry
   -> Windows process supervisor

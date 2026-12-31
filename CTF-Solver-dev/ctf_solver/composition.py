@@ -12,6 +12,7 @@ from .analysis.active_web import (
 )
 from .application import CtfSolverApplication
 from .registry import discover_engine
+from .rest_api import RestAPIAdapter
 from .sessions import SessionStore
 
 
@@ -51,6 +52,7 @@ class ApplicationComposition:
         self.browser_manager = browser_manager if browser_manager is not None else BrowserManager()
         self.tcp_sessions = tcp_sessions if tcp_sessions is not None else TcpSessionManager()
         self.network_limiter = network_limiter if network_limiter is not None else SessionRateLimiter()
+        self.rest_api = RestAPIAdapter(self.application)
         self._cleanup_stop = threading.Event()
         self._cleanup_thread: threading.Thread | None = None
         self._lifecycle_lock = threading.RLock()
@@ -76,6 +78,7 @@ class ApplicationComposition:
 
     def cancel_session_work(self, session_id: str) -> None:
         self.application.cancel_session_investigations(session_id)
+        self.rest_api.cancel_session(session_id)
         self.browser_manager.cancel_session(session_id)
 
     def close_session_resources(self, session_id: str) -> None:
@@ -103,6 +106,7 @@ class ApplicationComposition:
         orphaned_investigations = investigation_sessions - live_sessions
         for session_id in orphaned_investigations:
             self.cancel_session_work(session_id)
+        self.rest_api.cancel_orphans(live_sessions)
         self.tcp_sessions.close_orphans(live_sessions)
         self.browser_manager.close_orphans(live_sessions)
         self.network_limiter.clear_orphans(live_sessions)
@@ -135,6 +139,7 @@ class ApplicationComposition:
         if cleanup_thread is not None and cleanup_thread is not threading.current_thread():
             cleanup_thread.join(timeout=5)
         self.cancel_all_work()
+        self.rest_api.shutdown()
         failures = []
         for cleanup in (self.tcp_sessions.close_all, self.browser_manager.close_all):
             try:
