@@ -344,6 +344,11 @@ class SessionRateLimiter:
         with self._lock:
             self._times.pop(session_id, None)
 
+    def clear_orphans(self, live_sessions: set[str]) -> None:
+        with self._lock:
+            for session_id in set(self._times) - live_sessions:
+                self._times.pop(session_id, None)
+
 
 class TcpSessionManager:
     """Bounded native socket interactions; sockets are keyed to one challenge session."""
@@ -434,10 +439,24 @@ class TcpSessionManager:
         for session_id in expired:
             self.close_session(session_id)
 
-    def expire_idle(self, idle_seconds: float = 1800) -> int:
-        now=time.monotonic()
+    def session_ids(self) -> set[str]:
         with self._lock:
-            expired=[(item[0],key) for key,item in self._items.items() if now-item[4][0]>idle_seconds]
+            return {item[0] for item in self._items.values()}
+
+    def expire_idle(
+        self,
+        idle_seconds: float = 1800,
+        protected_sessions: set[str] | None = None,
+    ) -> int:
+        now=time.monotonic()
+        protected_sessions = protected_sessions or set()
+        with self._lock:
+            expired=[
+                (item[0], key)
+                for key, item in self._items.items()
+                if item[0] not in protected_sessions
+                and now - item[4][0] > idle_seconds
+            ]
         for owner,key in expired:
             try:self.close(owner,key)
             except (KeyError,OSError):pass
@@ -825,18 +844,39 @@ class BrowserManager:
             return {"success": True, "status": "closed"}
         raise ValueError("unsupported browser operation")
 
-    def close_all(self):
-        for sid in list(self._sessions):
-            try: self.call("close", sid)
-            except Exception: pass
-        if self._pw:
-            self._executor.submit(self._pw.stop).result(timeout=10); self._pw = None
-        self._executor.shutdown(wait=True, cancel_futures=True)
+    def session_ids(self) -> set[str]:
+        return set(self._executor.submit(lambda: tuple(self._sessions)).result(timeout=10))
 
-    def close_session(self, session_id: str) -> None:
-        if session_id in self._sessions:
-            try: self.call("close", session_id)
-            except Exception: pass
+    def close_orphans(self, live_sessions: set[str]) -> None:
+        failures = []
+        for session_id in self.session_ids() - live_sessions:
+            if not self.close_session(session_id):
+                failures.append(session_id)
+        if failures:
+            raise RuntimeError("could not close orphan browser sessions")
+
+    def close_all(self):
+        failures = []
+        for session_id in self.session_ids():
+            if not self.close_session(session_id):
+                failures.append(session_id)
+        try:
+            if self._pw:
+                self._executor.submit(self._pw.stop).result(timeout=10)
+        finally:
+            self._pw = None
+            self._executor.shutdown(wait=True, cancel_futures=True)
+        if failures:
+            raise RuntimeError("could not close all browser sessions")
+
+    def close_session(self, session_id: str) -> bool:
+        try:
+            if session_id not in self.session_ids():
+                return True
+            self.call("close", session_id)
+            return session_id not in self.session_ids()
+        except Exception:
+            return False
 
     def cancel_session(self, session_id: str) -> None:
         """Signal an in-flight browser action; routed requests will be aborted."""

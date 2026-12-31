@@ -66,6 +66,29 @@ class SessionStore:
                     result.append({"session_id": session_id, "created_at": float(record["created"])})
             return result
 
+    def active_session_ids(self, owner: str) -> set[str]:
+        """Return unexpired owner sessions and expired sessions with active operations."""
+        now = time.time()
+        with self._lock:
+            return {
+                session_id
+                for session_id, record in self._sessions.items()
+                if record["owner"] == owner
+                and (
+                    now - float(record["created"]) <= self.expiry_seconds
+                    or self._active_operations.get(session_id, 0) > 0
+                    or session_id in self._deleting
+                )
+            }
+
+    def active_operation_session_ids(self) -> set[str]:
+        with self._lock:
+            return {
+                session_id
+                for session_id, count in self._active_operations.items()
+                if count > 0
+            }
+
     def get(self, session_id: str, owner: str) -> dict[str, object] | None:
         with self._lock:
             record = self._get_locked(session_id, owner)

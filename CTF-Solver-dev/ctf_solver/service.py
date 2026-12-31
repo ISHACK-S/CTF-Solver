@@ -13,6 +13,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import urlparse
 
+from .application import CtfSolverApplication
+from .composition import ApplicationComposition
+from .contracts import (
+    AppError,
+    ArtifactDeleteRequest,
+    ArtifactDownloadRequest,
+    ArtifactListRequest,
+    ArtifactUploadRequest,
+    CreateSessionRequest,
+    DeleteSessionRequest,
+    ErrorKind,
+    GetSessionRequest,
+    ListSessionsRequest,
+)
 from .registry import discover_engine
 from .sessions import SessionStore
 from .intake import inspect_challenge_archive, IntakeError
@@ -47,6 +61,8 @@ def _operation_policy(operation: Any) -> dict[str, Any]:
 class ExecutionRequestHandler(BaseHTTPRequestHandler):
     engine = discover_engine()
     sessions = SessionStore()
+    application: CtfSolverApplication | None = None
+    composition: ApplicationComposition | None = None
     token = _load_or_create_token()
     active_investigations: dict[tuple[str, str], threading.Event] = {}
     investigation_lock = threading.RLock()
@@ -56,7 +72,27 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
     network_limiter = SessionRateLimiter()
 
     @classmethod
+    def configure_composition(cls, composition: ApplicationComposition) -> None:
+        composition.configure_http_handler(cls)
+
+    @classmethod
+    def get_composition(cls) -> ApplicationComposition:
+        if cls.composition is None:
+            composition = ApplicationComposition(
+                session_store=cls.sessions,
+                engine=cls.engine,
+                browser_manager=cls.browser_manager,
+                tcp_sessions=cls.tcp_sessions,
+                network_limiter=cls.network_limiter,
+            )
+            cls.configure_composition(composition)
+        return cls.composition
+
+    @classmethod
     def _cancel_session_work(cls, session_id: str) -> None:
+        if cls.composition is not None:
+            cls.composition.cancel_session_work(session_id)
+            return
         with cls.investigation_lock:
             active = [key for key in cls.active_investigations if key[0] == session_id]
             for key in active:
@@ -109,16 +145,64 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             return
         path = urlparse(self.path).path
         if path == "/api/sessions":
+            if self.application is not None:
+                try:
+                    result = self.application.list_sessions(ListSessionsRequest())
+                except AppError as error:
+                    self._write_application_error(error)
+                    return
+                self._write_json(200, {"success": result.success, "sessions": result.sessions})
+                return
             self._write_json(200, {"success": True, "sessions": self.sessions.list_for_owner("local")})
             return
         if path.startswith("/api/sessions/") and path.endswith("/artifacts"):
             session_id = path.split("/")[3]
+            if self.application is not None:
+                try:
+                    result = self.application.list_artifacts(
+                        ArtifactListRequest(session_id=session_id)
+                    )
+                except AppError as error:
+                    self._write_application_error(error)
+                    return
+                self._write_json(200, {
+                    "success": True,
+                    "artifacts": [
+                        {"filename": item.filename, "size": item.size}
+                        for item in result.artifacts
+                    ],
+                })
+                return
             result = self._session_call(lambda: self.sessions.list_artifacts(session_id, "local"))
             if result is not None:
                 self._write_json(200, {"success": True, "artifacts": result})
             return
         if path.startswith("/api/sessions/"):
             session_id = path.split("/")[3]
+            if self.application is not None:
+                try:
+                    record = self.application.get_session(
+                        GetSessionRequest(session_id=session_id)
+                    )
+                except AppError as error:
+                    self._write_application_error(error)
+                    return
+                suffix = path.split("/")[-1]
+                if suffix == "context":
+                    self._write_json(200, {
+                        "success": True,
+                        "session_id": record.session_id,
+                        "challenge_context": record.challenge_context,
+                        "active_web_history": record.active_web_history or [],
+                    })
+                else:
+                    self._write_json(200, {
+                        "success": True,
+                        "session_id": record.session_id,
+                        "created_at": record.created_at,
+                        "challenge_context": record.challenge_context,
+                    })
+                return
             record = self.sessions.get(session_id, "local")
             if record:
                 suffix = path.split("/")[-1]
@@ -245,6 +329,14 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             body = self._body_or_error()
             if body is None:
                 return
+            if self.application is not None:
+                try:
+                    session = self.application.create_session(CreateSessionRequest())
+                except AppError as error:
+                    self._write_application_error(error)
+                    return
+                self._write_json(201, {"success": True, "session_id": session.session_id})
+                return
             try:
                 session = self.sessions.create("local")
                 self._write_json(201, {"success": True, **session})
@@ -254,6 +346,22 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/artifacts/upload":
             body = self._body_or_error()
             if body is None:
+                return
+            if self.application is not None:
+                try:
+                    result = self.application.upload_artifact(ArtifactUploadRequest(
+                        session_id=str(body.get("session_id", "")),
+                        filename=str(body.get("filename", "")),
+                        content_base64=body.get("content", ""),
+                    ))
+                except AppError as error:
+                    self._write_application_error(error)
+                    return
+                self._write_json(201, {
+                    "success": result.success,
+                    "filename": result.artifact.filename,
+                    "size": result.artifact.size,
+                })
                 return
             try:
                 result = self.sessions.save(str(body.get("session_id", "")), "local", str(body.get("filename", "")), body.get("content", ""))
@@ -265,6 +373,22 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             body = self._body_or_error()
             if body is None:
                 return
+            if self.application is not None:
+                try:
+                    result = self.application.download_artifact(ArtifactDownloadRequest(
+                        session_id=str(body.get("session_id", "")),
+                        filename=str(body.get("filename", "")),
+                    ))
+                except AppError as error:
+                    self._write_application_error(error)
+                    return
+                self._write_json(200, {
+                    "success": True,
+                    "filename": result.filename,
+                    "size": result.size,
+                    "content": result.content_base64,
+                })
+                return
             try:
                 self._write_json(200, {"success": True, **self.sessions.load(str(body.get("session_id", "")), "local", str(body.get("filename", "")))})
             except Exception as error:
@@ -273,6 +397,17 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
         if path == "/api/artifacts/delete":
             body = self._body_or_error()
             if body is None:
+                return
+            if self.application is not None:
+                try:
+                    self.application.delete_artifact(ArtifactDeleteRequest(
+                        session_id=str(body.get("session_id", "")),
+                        filename=str(body.get("filename", "")),
+                    ))
+                except AppError as error:
+                    self._write_application_error(error)
+                    return
+                self._write_json(200, {"success": True, "status": "deleted"})
                 return
             try:
                 deleted = self.sessions.delete_artifact(str(body.get("session_id", "")), "local", str(body.get("filename", "")))
@@ -419,6 +554,26 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
             if body is None:
                 return
             session_to_delete = str(body.get("session_id", ""))
+            if self.application is not None:
+                try:
+                    self.application.delete_session(
+                        DeleteSessionRequest(session_id=session_to_delete)
+                    )
+                except AppError as error:
+                    if error.kind == ErrorKind.MISSING_SESSION:
+                        self._write_json(404, {
+                            "success": False,
+                            "status": "missing_session",
+                        })
+                    else:
+                        self._write_json(500, {
+                            "success": False,
+                            "status": "internal_error",
+                            "error": error.message,
+                        })
+                    return
+                self._write_json(200, {"success": True, "status": "deleted"})
+                return
             self._cancel_session_work(session_to_delete)
             deleted = self.sessions.delete(session_to_delete, "local")
             if deleted:
@@ -553,6 +708,26 @@ class ExecutionRequestHandler(BaseHTTPRequestHandler):
         else:
             self._write_json(500, {"success": False, "status": "internal_error", "error": "Artifact operation failed"})
 
+    def _write_application_error(self, error: AppError) -> None:
+        status_code = {
+            ErrorKind.MISSING_SESSION: 404,
+            ErrorKind.MISSING_ARTIFACT: 404,
+            ErrorKind.AUTHORIZATION_FAILED: 403,
+            ErrorKind.INVALID_ARGUMENTS: 400,
+            ErrorKind.QUOTA_EXCEEDED: 413,
+        }.get(error.kind, 500)
+        status = error.kind.value
+        if (
+            error.kind == ErrorKind.QUOTA_EXCEEDED
+            and "individual upload size limit" in error.message
+        ):
+            status = "upload_too_large"
+        self._write_json(status_code, {
+            "success": False,
+            "status": status,
+            "error": error.message,
+        })
+
     def _write_json(self, status: int, value: dict[str, object]) -> None:
         encoded = json.dumps(value).encode("utf-8")
         self.send_response(status)
@@ -582,41 +757,19 @@ def main() -> None:
     args = parser.parse_args()
     if args.host not in {"127.0.0.1", "::1", "localhost"}:
         parser.error("The execution service may only bind to a loopback address")
+    composition = ExecutionRequestHandler.get_composition()
     server = ThreadingHTTPServer((args.host, args.port), ExecutionRequestHandler)
     server.daemon_threads = True
-    cleanup_stop = threading.Event()
-
-    def cleanup_loop() -> None:
-        while not cleanup_stop.wait(300):
-            ExecutionRequestHandler.sessions.cleanup_expired()
-            ExecutionRequestHandler.tcp_sessions.expire_idle()
-            live = {item["session_id"] for item in ExecutionRequestHandler.sessions.list_for_owner("local")}
-            with ExecutionRequestHandler.investigation_lock:
-                orphan_investigations = {sid for sid, _iid in ExecutionRequestHandler.active_investigations} - live
-            for orphan in orphan_investigations:
-                ExecutionRequestHandler._cancel_session_work(orphan)
-            ExecutionRequestHandler.tcp_sessions.close_orphans(live)
-            browser_sessions = set(ExecutionRequestHandler.browser_manager._sessions)
-            for orphan in browser_sessions - live:
-                ExecutionRequestHandler.browser_manager.close_session(orphan)
-
-    cleanup_thread = threading.Thread(target=cleanup_loop, name="ctf-session-cleanup", daemon=True)
-    cleanup_thread.start()
+    composition.start_cleanup()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        cleanup_stop.set()
-        with ExecutionRequestHandler.investigation_lock:
-            active_sessions = {sid for sid, _iid in ExecutionRequestHandler.active_investigations}
-        for session_id in active_sessions:
-            ExecutionRequestHandler._cancel_session_work(session_id)
+        composition.cancel_all_work()
         server.shutdown()
         server.server_close()
-        cleanup_thread.join(timeout=2)
-        ExecutionRequestHandler.tcp_sessions.close_all()
-        ExecutionRequestHandler.browser_manager.close_all()
+        composition.shutdown()
 
 
 if __name__ == "__main__":

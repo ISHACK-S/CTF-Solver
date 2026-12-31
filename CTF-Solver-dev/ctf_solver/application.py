@@ -7,7 +7,7 @@ import json
 import threading
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .contracts import (
     AppError,
@@ -61,13 +61,54 @@ class CtfSolverApplication:
                  session_store: SessionStore | None = None,
                  engine: Any | None = None,
                  owner: str = "local"):
-        self.sessions = session_store or SessionStore()
-        self.engine = engine or discover_engine()
+        self.sessions = session_store if session_store is not None else SessionStore()
+        self.engine = engine if engine is not None else discover_engine()
         self.owner = owner
         self._investigation_lock = threading.RLock()
         self._investigation_events: dict[tuple[str, str], threading.Event] = {}
         self._investigation_results: dict[tuple[str, str],
                                           InvestigationStatusResult] = {}
+        self._session_delete_started: Callable[[str], None] | None = None
+        self._session_deleted: Callable[[str], None] | None = None
+        self._lifecycle_owner: object | None = None
+
+    def bind_session_lifecycle(
+        self,
+        owner: object,
+        *,
+        on_delete_started: Callable[[str], None],
+        on_deleted: Callable[[str], None],
+    ) -> None:
+        self.ensure_session_lifecycle_available(owner)
+        self._lifecycle_owner = owner
+        self._session_delete_started = on_delete_started
+        self._session_deleted = on_deleted
+
+    def ensure_session_lifecycle_available(self, owner: object) -> None:
+        if self._lifecycle_owner is not None and self._lifecycle_owner is not owner:
+            raise ValueError("application already has a session lifecycle owner")
+
+    def cancel_session_investigations(self, session_id: str) -> int:
+        with self._investigation_lock:
+            active = [
+                key for key in self._investigation_events
+                if key[0] == session_id
+            ]
+            for key in active:
+                self._investigation_events.pop(key).set()
+            return len(active)
+
+    def active_investigation_sessions(self) -> set[str]:
+        with self._investigation_lock:
+            return {session_id for session_id, _ in self._investigation_events}
+
+    @property
+    def investigation_event_registry(self) -> dict[tuple[str, str], threading.Event]:
+        return self._investigation_events
+
+    @property
+    def investigation_registry_lock(self) -> threading.RLock:
+        return self._investigation_lock
 
     def create_session(self, request: CreateSessionRequest | dict[str, Any]) -> SessionResult:
         request = self._contract(request, CreateSessionRequest)
@@ -112,10 +153,27 @@ class CtfSolverApplication:
 
     def delete_session(self, request: DeleteSessionRequest | dict[str, Any]) -> DeleteSessionResult:
         request = self._contract(request, DeleteSessionRequest)
+        if not self.sessions.get(request.session_id, self.owner):
+            raise AppError(ErrorKind.MISSING_SESSION,
+                           "Session not found or expired")
+        try:
+            if self._session_delete_started is not None:
+                self._session_delete_started(request.session_id)
+        except Exception as error:
+            raise AppError(ErrorKind.INTERNAL_ERROR,
+                           "Session cleanup could not be prepared",
+                           type(error).__name__) from error
         deleted = self.sessions.delete(request.session_id, self.owner)
         if not deleted:
             raise AppError(ErrorKind.MISSING_SESSION,
                            "Session not found or expired")
+        try:
+            if self._session_deleted is not None:
+                self._session_deleted(request.session_id)
+        except Exception as error:
+            raise AppError(ErrorKind.INTERNAL_ERROR,
+                           "Session was deleted but runtime cleanup failed",
+                           type(error).__name__) from error
         return DeleteSessionResult(
             deleted=True,
             session_id=request.session_id,
